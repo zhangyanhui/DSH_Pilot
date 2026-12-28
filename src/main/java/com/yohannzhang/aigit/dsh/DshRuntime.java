@@ -5,6 +5,7 @@ import com.intellij.openapi.progress.ProgressIndicator;
 import com.yohannzhang.aigit.config.PromptSettings;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -27,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -42,11 +44,17 @@ public final class DshRuntime {
     private static final boolean WINDOWS =
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     private static final long HEADLESS_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(5);
+    private static final int MAX_COMMAND_OUTPUT = 512 * 1024;
+    /** 探测失败后的静默期：避免每次 UI 状态刷新都重新跑一遍 shell 探测 */
+    private static final long MISS_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final List<String> WINDOWS_ENV_KEYS = List.of(
             "HKCU\\Environment",
             "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
 
+    private static final Object EXECUTABLE_LOCK = new Object();
+    private static final Object ENV_LOCK = new Object();
     private static volatile String cachedExecutable;
+    private static volatile long cachedMissAt;
     private static volatile Map<String, String> cachedShellEnv;
     private static volatile String cachedWindowsRegistryPath;
     private static final Map<String, String> cachedWindowsEnv = new HashMap<>();
@@ -55,9 +63,19 @@ public final class DshRuntime {
     }
 
     public static String notFoundMessage() {
-        return WINDOWS
-                ? "未找到 dsh。请先安装（npm i -g @deepseek-ai/dsh），并确认命令行里可以直接执行 dsh；也可在 Settings > Tools > DSH Pilot 或环境变量 DSH_PATH 中指定 dsh.cmd 的完整路径。"
-                : "未找到 dsh。请先安装（npm i -g @deepseek-ai/dsh），并确认终端里可以直接执行 dsh；也可在 Settings > Tools > DSH Pilot 中指定 dsh 路径。";
+        return (WINDOWS
+                ? "未找到 dsh。本插件不自带运行时，必须先安装 Node.js 24.22.3+（或 26.13.1+）与 dsh：\n"
+                + "1) 安装 Node.js：从 https://nodejs.org 下载 LTS，或用 nvm / winget 安装\n"
+                + "2) 安装 dsh：npm i -g @deepseek-ai/dsh\n"
+                + "3) 验证：在命令行执行 node -v 和 dsh --version\n"
+                + "4) 在终端运行 dsh 完成模型与密钥配置（插件复用 dsh 的配置）\n"
+                + "也可以在 Settings > Tools > DSH Pilot 里手动指定 dsh.cmd 的完整路径，或设置环境变量 DSH_PATH。"
+                : "未找到 dsh。本插件不自带运行时，必须先安装 Node.js 24.22.3+（或 26.13.1+）与 dsh：\n"
+                + "1) 安装 Node.js：nvm install 24（或 brew install node）\n"
+                + "2) 安装 dsh：npm i -g @deepseek-ai/dsh\n"
+                + "3) 验证：在终端执行 node -v 和 dsh --version\n"
+                + "4) 在终端运行 dsh 完成模型与密钥配置（插件复用 dsh 的配置）\n"
+                + "也可以在 Settings > Tools > DSH Pilot 里手动指定 dsh 路径。");
     }
 
     /**
@@ -68,21 +86,40 @@ public final class DshRuntime {
         if (cached != null) {
             return cached;
         }
-        String found = findSystemDshExecutable(configuredDshPath());
-        if (found != null) {
-            cachedExecutable = found;
+        synchronized (EXECUTABLE_LOCK) {
+            cached = cachedExecutable;
+            if (cached != null) {
+                return cached;
+            }
+            long missedAt = cachedMissAt;
+            if (missedAt != 0 && System.nanoTime() - missedAt < MISS_TTL_NANOS) {
+                return null;
+            }
+            String found = findSystemDshExecutable(configuredDshPath());
+            if (found != null) {
+                cachedExecutable = found;
+                cachedMissAt = 0;
+            } else {
+                cachedMissAt = System.nanoTime();
+            }
+            return found;
         }
-        return found;
     }
 
     /**
      * 清除探测缓存，让接下来重新读取设置与 PATH（修改 dsh 路径后调用）
      */
     public static void resetCache() {
-        cachedExecutable = null;
-        cachedWindowsRegistryPath = null;
-        synchronized (cachedWindowsEnv) {
-            cachedWindowsEnv.clear();
+        synchronized (EXECUTABLE_LOCK) {
+            cachedExecutable = null;
+            cachedMissAt = 0;
+            cachedWindowsRegistryPath = null;
+            synchronized (cachedWindowsEnv) {
+                cachedWindowsEnv.clear();
+            }
+        }
+        synchronized (ENV_LOCK) {
+            cachedShellEnv = null;
         }
     }
 
@@ -108,8 +145,13 @@ public final class DshRuntime {
         if (candidate.isEmpty()) {
             resetCache();
             found = findSystemDshExecutable("");
-            if (found != null) {
-                cachedExecutable = found;
+            synchronized (EXECUTABLE_LOCK) {
+                if (found != null) {
+                    cachedExecutable = found;
+                    cachedMissAt = 0;
+                } else {
+                    cachedMissAt = System.nanoTime();
+                }
             }
         } else {
             found = resolveOverride(candidate);
@@ -124,6 +166,151 @@ public final class DshRuntime {
         return "已找到 dsh：" + found + (version == null || version.isBlank() ? "" : "\n版本：" + version);
     }
 
+    private static final class CommandResult {
+        final byte[] output;
+        final int exitCode;
+        final boolean timedOut;
+
+        CommandResult(byte[] output, int exitCode, boolean timedOut) {
+            this.output = output;
+            this.exitCode = exitCode;
+            this.timedOut = timedOut;
+        }
+    }
+
+    /**
+     * 运行一次短命辅助命令（探测、版本、注册表、登录 shell），合并 stderr 并限时、限量读取输出。
+     * 必须由后台读取线程持续消费管道，否则子进程写满缓冲区会卡死到超时。
+     */
+    static CommandResult runCommand(List<String> argv, long timeoutMs, Consumer<ProcessBuilder> customizer)
+            throws IOException, InterruptedException {
+        ProcessBuilder builder = new ProcessBuilder(argv);
+        builder.redirectErrorStream(true);
+        if (customizer != null) {
+            customizer.accept(builder);
+        }
+        Process process = builder.start();
+        try {
+            try {
+                process.getOutputStream().close();
+            } catch (IOException ignored) {
+                // 进程提前退出时忽略
+            }
+            ByteArrayOutputStream sink = new ByteArrayOutputStream();
+            Thread reader = new Thread(() -> {
+                byte[] buffer = new byte[8192];
+                int total = 0;
+                try (InputStream in = process.getInputStream()) {
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        if (total >= MAX_COMMAND_OUTPUT) {
+                            continue;
+                        }
+                        int keep = Math.min(read, MAX_COMMAND_OUTPUT - total);
+                        synchronized (sink) {
+                            sink.write(buffer, 0, keep);
+                        }
+                        total += keep;
+                    }
+                } catch (IOException ignored) {
+                    // 进程被终止时忽略
+                }
+            }, "dsh-command-reader");
+            reader.setDaemon(true);
+            reader.start();
+            boolean exited;
+            try {
+                exited = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                destroyProcessTree(process, 500L);
+                throw e;
+            }
+            if (!exited) {
+                destroyProcessTree(process, 500L);
+                return new CommandResult(new byte[0], -1, true);
+            }
+            int exitCode = process.exitValue();
+            reader.join(500);
+            byte[] output;
+            synchronized (sink) {
+                output = sink.toByteArray();
+            }
+            return new CommandResult(output, exitCode, false);
+        } finally {
+            if (process.isAlive()) {
+                destroyProcessTree(process, 500L);
+            }
+        }
+    }
+
+    static void destroyProcessTree(Process process) {
+        destroyProcessTree(process, 1500L);
+    }
+
+    /**
+     * 结束进程及其子孙进程：Windows 下 cmd.exe /c 派生的 node 若只杀 cmd 会变成孤儿，
+     * 先记录并终止子孙，再处理父进程；宽限期后仍未退出则强制结束并回收，避免僵尸进程。
+     */
+    static void destroyProcessTree(Process process, long graceMillis) {
+        if (process == null) {
+            return;
+        }
+        try {
+            process.getOutputStream().close();
+        } catch (IOException ignored) {
+            // 进程已退出时忽略
+        }
+        List<ProcessHandle> descendants = new ArrayList<>();
+        try (Stream<ProcessHandle> stream = process.toHandle().descendants()) {
+            stream.forEach(descendants::add);
+        } catch (RuntimeException ignored) {
+            // 进程已退出时无法枚举子孙
+        }
+        destroyHandles(descendants, false);
+        try {
+            process.destroy();
+        } catch (RuntimeException ignored) {
+            // 忽略销毁失败
+        }
+        if (waitQuietly(process, graceMillis)) {
+            destroyHandles(descendants, true);
+            return;
+        }
+        destroyHandles(descendants, true);
+        try {
+            process.destroyForcibly();
+        } catch (RuntimeException ignored) {
+            // 忽略销毁失败
+        }
+        waitQuietly(process, 500L);
+    }
+
+    private static void destroyHandles(List<ProcessHandle> handles, boolean force) {
+        for (ProcessHandle handle : handles) {
+            try {
+                if (!handle.isAlive()) {
+                    continue;
+                }
+                if (force) {
+                    handle.destroyForcibly();
+                } else {
+                    handle.destroy();
+                }
+            } catch (RuntimeException ignored) {
+                // 进程已退出或无权限时忽略
+            }
+        }
+    }
+
+    private static boolean waitQuietly(Process process, long millis) {
+        try {
+            return process.waitFor(millis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     private static String readVersion(String executable) {
         List<String> argv = new ArrayList<>();
         String lower = executable.toLowerCase(Locale.ROOT);
@@ -136,21 +323,12 @@ public final class DshRuntime {
         }
         argv.add(executable);
         argv.add("--version");
-        Process process = null;
         try {
-            ProcessBuilder builder = new ProcessBuilder(argv);
-            prepareEnvironment(builder);
-            builder.redirectErrorStream(true);
-            process = builder.start();
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+            CommandResult result = runCommand(argv, 5000L, builder -> prepareEnvironment(builder, executable));
+            if (result.timedOut || result.exitCode != 0) {
                 return null;
             }
-            if (process.exitValue() != 0) {
-                return null;
-            }
-            byte[] raw = process.getInputStream().readAllBytes();
-            String output = WINDOWS ? decodeOutput(raw) : new String(raw, StandardCharsets.UTF_8);
+            String output = WINDOWS ? decodeOutput(result.output) : new String(result.output, StandardCharsets.UTF_8);
             for (String line : output.split("\n")) {
                 String trimmed = line.trim();
                 if (!trimmed.isEmpty()) {
@@ -161,10 +339,6 @@ public final class DshRuntime {
             LOG.info("读取 dsh 版本失败: " + e.getMessage());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        } finally {
-            if (process != null && process.isAlive()) {
-                process.destroyForcibly();
-            }
         }
         return null;
     }
@@ -220,7 +394,7 @@ public final class DshRuntime {
         // 任务优先通过 stdin 传入：不传 "-" 等位置参数，避免 Windows 命令行长度上限，
         // 也兼容会把 "-" 当成普通任务内容的 dsh 版本
         long startedAt = System.currentTimeMillis();
-        HeadlessResult result = executeHeadless(
+        HeadlessResult result = executeHeadless(executable,
                 command(executable, "headless", List.of()), workingDir, prompt, indicator);
         if (result.cancelled) {
             return "";
@@ -229,7 +403,7 @@ public final class DshRuntime {
                 && result.stderr.toLowerCase(Locale.ROOT).contains("a task is required")) {
             // dsh 0.1.5 及更早版本不支持 stdin，只接受位置参数，改用完整提示词重试
             LOG.info("当前 dsh 不支持 stdin 传参，改用位置参数重试");
-            result = executeHeadless(
+            result = executeHeadless(executable,
                     positionalHeadlessCommand(executable, prompt), workingDir, null, indicator);
             if (result.cancelled) {
                 return "";
@@ -260,64 +434,78 @@ public final class DshRuntime {
         }
     }
 
-    private static HeadlessResult executeHeadless(List<String> command, Path workingDir, String stdinText,
-                                                   ProgressIndicator indicator)
+    private static HeadlessResult executeHeadless(String dshExecutable, List<String> command,
+                                                   Path workingDir, String stdinText, ProgressIndicator indicator)
             throws IOException, InterruptedException {
         ProcessBuilder builder = new ProcessBuilder(command);
         if (workingDir != null) {
             builder.directory(workingDir.toFile());
         }
-        prepareEnvironment(builder);
+        // 用 dsh 自身路径推导同目录 node，而不是用 argv[0]（Windows 下是 cmd.exe）
+        prepareEnvironment(builder, dshExecutable);
 
         Process process = builder.start();
-        StringBuilder stdout = new StringBuilder();
-        StringBuilder stderr = new StringBuilder();
-        Thread outReader = drain(process.getInputStream(), stdout, null);
-        Thread errReader = drain(process.getErrorStream(), stderr, "[dsh] ");
-        if (stdinText != null) {
-            Thread inWriter = new Thread(() -> {
-                try (OutputStream stdin = process.getOutputStream()) {
-                    stdin.write(stdinText.getBytes(StandardCharsets.UTF_8));
+        try {
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            Thread outReader = drain(process.getInputStream(), stdout, null);
+            Thread errReader = drain(process.getErrorStream(), stderr, "[dsh] ");
+            if (stdinText != null) {
+                Thread inWriter = new Thread(() -> {
+                    try (OutputStream stdin = process.getOutputStream()) {
+                        stdin.write(stdinText.getBytes(StandardCharsets.UTF_8));
+                    } catch (IOException ignored) {
+                        // 进程提前退出时忽略
+                    }
+                }, "dsh-headless-stdin");
+                inWriter.setDaemon(true);
+                inWriter.start();
+            } else {
+                try {
+                    process.getOutputStream().close();
                 } catch (IOException ignored) {
                     // 进程提前退出时忽略
                 }
-            }, "dsh-headless-stdin");
-            inWriter.setDaemon(true);
-            inWriter.start();
-        } else {
-            try {
-                process.getOutputStream().close();
-            } catch (IOException ignored) {
-                // 进程提前退出时忽略
             }
-        }
 
-        long deadline = System.currentTimeMillis() + HEADLESS_TIMEOUT_MS;
-        while (true) {
-            if (indicator != null && indicator.isCanceled()) {
-                process.destroy();
-                return new HeadlessResult("", "", -1, true);
+            long deadline = System.currentTimeMillis() + HEADLESS_TIMEOUT_MS;
+            while (true) {
+                if (indicator != null && indicator.isCanceled()) {
+                    destroyProcessTree(process, 1500L);
+                    return new HeadlessResult("", "", -1, true);
+                }
+                if (process.waitFor(200, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+                if (System.currentTimeMillis() > deadline) {
+                    destroyProcessTree(process, 1500L);
+                    throw new IOException("dsh 执行超时（超过 5 分钟），已终止");
+                }
             }
-            if (process.waitFor(200, TimeUnit.MILLISECONDS)) {
-                break;
-            }
-            if (System.currentTimeMillis() > deadline) {
-                process.destroy();
-                throw new IOException("dsh 执行超时（超过 5 分钟），已终止");
-            }
-        }
 
-        outReader.join(2000);
-        errReader.join(500);
-        String text;
-        synchronized (stdout) {
-            text = stdout.toString().trim();
+            outReader.join(2000);
+            errReader.join(500);
+            String text;
+            synchronized (stdout) {
+                text = stdout.toString().trim();
+            }
+            String error;
+            synchronized (stderr) {
+                error = stderr.toString();
+            }
+            return new HeadlessResult(text, error, process.exitValue(), false);
+        } catch (InterruptedException e) {
+            destroyProcessTree(process, 1500L);
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (RuntimeException e) {
+            destroyProcessTree(process, 1500L);
+            throw e;
+        } finally {
+            if (process.isAlive()) {
+                destroyProcessTree(process, 1500L);
+            }
         }
-        String error;
-        synchronized (stderr) {
-            error = stderr.toString();
-        }
-        return new HeadlessResult(text, error, process.exitValue(), false);
     }
 
     /**
@@ -364,6 +552,31 @@ public final class DshRuntime {
         return argv;
     }
 
+    /**
+     * 用 node 直接执行 dsh 的脚本本体，绕开 shebang 对 PATH 的依赖；
+     * 找不到脚本或 node 时返回 null
+     */
+    public static List<String> nodeCommand(String executable, String profile, List<String> args) {
+        Path script = resolveDshScript(executable);
+        if (script == null) {
+            LOG.info("未定位到 dsh 的 bin.js，无法改用 node 启动");
+            return null;
+        }
+        String node = findExecutable(WINDOWS ? "node.exe" : "node",
+                buildChildPath(loginShellEnv().get("PATH")));
+        if (node == null) {
+            LOG.info("未找到 node，无法改用 node 启动 dsh");
+            return null;
+        }
+        List<String> argv = new ArrayList<>();
+        argv.add(node);
+        argv.add(script.toString());
+        argv.add("--profile");
+        argv.add(profile);
+        argv.addAll(args);
+        return argv;
+    }
+
     private static Path resolveDshScript(String executable) {
         Path exePath;
         try {
@@ -374,6 +587,16 @@ public final class DshRuntime {
         String lower = executable.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".js")) {
             return Files.isRegularFile(exePath) ? exePath : null;
+        }
+        // 包管理器常把 dsh 做成指向 bin.js 的软链接（如 /opt/homebrew/bin/dsh）
+        try {
+            Path real = exePath.toRealPath();
+            String realLower = real.toString().toLowerCase(Locale.ROOT);
+            if (realLower.endsWith(".js") || realLower.endsWith(".mjs") || realLower.endsWith(".cjs")) {
+                return real;
+            }
+        } catch (IOException ignored) {
+            // 软链接不可解析时继续按目录布局查找
         }
         Path parent = exePath.getParent();
         if (parent == null) {
@@ -465,17 +688,13 @@ public final class DshRuntime {
             return null;
         }
         try {
-            ProcessBuilder builder = new ProcessBuilder(
-                    systemExecutable("cmd.exe"), "/c", "where", "node.exe");
-            builder.redirectErrorStream(true);
-            builder.environment().put("PATH", buildChildPath(null));
-            Process process = builder.start();
-            byte[] raw = process.getInputStream().readAllBytes();
-            if (!process.waitFor(10, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+            List<String> argv = List.of(systemExecutable("cmd.exe"), "/c", "where", "node.exe");
+            CommandResult result = runCommand(argv, 10_000L,
+                    builder -> builder.environment().put("PATH", buildChildPath(null)));
+            if (result.timedOut) {
                 return null;
             }
-            for (String line : decodeOutput(raw).split("\n")) {
+            for (String line : decodeOutput(result.output).split("\n")) {
                 String path = line.trim();
                 if (path.isEmpty()) {
                     continue;
@@ -503,13 +722,52 @@ public final class DshRuntime {
      * Windows 补上注册表 PATH，避免 IDE 继承的 PATH 过旧导致找不到 npm/node/dsh
      */
     public static void prepareEnvironment(ProcessBuilder builder) {
+        prepareEnvironment(builder, null);
+    }
+
+    /**
+     * @param dshExecutable dsh 路径；其所在目录通常放着配套的 node（nvm / homebrew），优先级最高
+     */
+    public static void prepareEnvironment(ProcessBuilder builder, String dshExecutable) {
         if (WINDOWS) {
-            builder.environment().put("PATH", buildChildPath(null));
+            String path = buildChildPath(null);
+            String nodeDir = siblingNodeDir(dshExecutable);
+            builder.environment().put("PATH", nodeDir == null ? path : nodeDir + File.pathSeparator + path);
             return;
         }
         Map<String, String> shellEnv = loginShellEnv();
         builder.environment().putAll(shellEnv);
-        builder.environment().put("PATH", buildChildPath(shellEnv.get("PATH")));
+        String path = buildChildPath(shellEnv.get("PATH"));
+        // dsh 0.4 要求 node 24+，而 /usr/local/bin 之类目录可能放着旧 node，
+        // 因此优先使用 dsh 同目录下的 node，保证运行时与安装 dsh 时一致
+        String nodeDir = siblingNodeDir(dshExecutable);
+        if (nodeDir != null) {
+            path = nodeDir + File.pathSeparator + path;
+        }
+        builder.environment().put("PATH", path);
+    }
+
+    /**
+     * dsh 所在目录若自带 node，返回该目录；否则返回 null
+     */
+    private static String siblingNodeDir(String dshExecutable) {
+        if (dshExecutable == null || dshExecutable.isBlank()) {
+            return null;
+        }
+        try {
+            Path parent = Paths.get(dshExecutable).toAbsolutePath().getParent();
+            if (parent == null) {
+                return null;
+            }
+            for (String name : WINDOWS ? List.of("node.exe", "node") : List.of("node")) {
+                if (Files.isExecutable(parent.resolve(name))) {
+                    return parent.toString();
+                }
+            }
+        } catch (InvalidPathException ignored) {
+            // 非法路径直接跳过
+        }
+        return null;
     }
 
     private static Thread drain(InputStream stream, StringBuilder sink, String logPrefix) {
@@ -557,19 +815,27 @@ public final class DshRuntime {
         if (cached != null) {
             return cached;
         }
-        Map<String, String> env = new HashMap<>();
-        Path zsh = Paths.get("/bin/zsh");
-        if (!Files.isExecutable(zsh)) {
-            return env;
-        }
-        Process process = null;
-        try {
-            process = new ProcessBuilder(zsh.toString(), "-ilc", "env").start();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
+        synchronized (ENV_LOCK) {
+            cached = cachedShellEnv;
+            if (cached != null) {
+                return cached;
+            }
+            Map<String, String> env = new HashMap<>();
+            Path zsh = Paths.get("/bin/zsh");
+            if (!Files.isExecutable(zsh)) {
+                return env;
+            }
+            try {
+                CommandResult result = runCommand(List.of(zsh.toString(), "-ilc", "env"), 5000L, null);
+                if (result.timedOut) {
+                    LOG.info("读取登录 shell 环境超时，跳过 shell 环境");
+                }
+                String output = new String(result.output, StandardCharsets.UTF_8);
                 int count = 0;
-                while ((line = reader.readLine()) != null && count++ < 500) {
+                for (String line : output.split("\n")) {
+                    if (count++ >= 500) {
+                        break;
+                    }
                     int index = line.indexOf('=');
                     if (index <= 0) {
                         continue;
@@ -579,21 +845,16 @@ public final class DshRuntime {
                         env.put(key, line.substring(index + 1));
                     }
                 }
+                if (!env.isEmpty()) {
+                    cachedShellEnv = env;
+                }
+            } catch (IOException e) {
+                LOG.info("读取登录 shell 环境失败: " + e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                process.destroy();
-            }
-            if (!env.isEmpty()) {
-                cachedShellEnv = env;
-            }
-        } catch (Exception e) {
-            LOG.info("读取登录 shell 环境失败", e);
-        } finally {
-            if (process != null && process.isAlive()) {
-                process.destroy();
-            }
+            return env;
         }
-        return env;
     }
 
     /**
@@ -645,7 +906,8 @@ public final class DshRuntime {
     }
 
     /**
-     * 子进程 PATH：Windows 先补注册表 PATH，再补 node 的常见安装目录与 shell PATH
+     * 子进程 PATH：优先登录 shell 的 PATH（与用户终端一致），再补 node 的常见安装目录兜底。
+     * 顺序很重要：本机 /usr/local/bin 可能放着旧版 node，放到前面会让 dsh 用错运行时。
      */
     public static String buildChildPath(String shellPath) {
         List<String> segments = new ArrayList<>();
@@ -655,10 +917,10 @@ public final class DshRuntime {
                 segments.add(registryPath);
             }
         }
-        segments.addAll(candidateDirs());
         if (shellPath != null && !shellPath.isEmpty()) {
             segments.add(shellPath);
         }
+        segments.addAll(candidateDirs());
         String existing = System.getenv("PATH");
         if (existing != null && !existing.isEmpty()) {
             segments.add(existing);
@@ -861,18 +1123,15 @@ public final class DshRuntime {
             argv = List.of(shell, "-ilc", "command -v dsh || true");
         }
         try {
-            ProcessBuilder builder = new ProcessBuilder(argv);
-            builder.redirectErrorStream(true);
-            if (WINDOWS) {
-                builder.environment().put("PATH", buildChildPath(null));
-            }
-            Process process = builder.start();
-            byte[] raw = process.getInputStream().readAllBytes();
-            if (!process.waitFor(10, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+            CommandResult result = runCommand(argv, 10_000L, WINDOWS
+                    ? builder -> builder.environment().put("PATH", buildChildPath(null))
+                    : null);
+            if (result.timedOut) {
                 return null;
             }
-            String output = WINDOWS ? decodeOutput(raw) : new String(raw, StandardCharsets.UTF_8);
+            String output = WINDOWS
+                    ? decodeOutput(result.output)
+                    : new String(result.output, StandardCharsets.UTF_8);
             List<Path> matches = new ArrayList<>();
             for (String line : output.split("\n")) {
                 String path = line.trim();
@@ -1051,16 +1310,12 @@ public final class DshRuntime {
 
     private static String queryWindowsRegistryValue(String key, String valueName) {
         try {
-            ProcessBuilder builder = new ProcessBuilder(
-                    systemExecutable("reg.exe"), "query", key, "/v", valueName);
-            builder.redirectErrorStream(true);
-            Process process = builder.start();
-            byte[] raw = process.getInputStream().readAllBytes();
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+            List<String> argv = List.of(systemExecutable("reg.exe"), "query", key, "/v", valueName);
+            CommandResult result = runCommand(argv, 5000L, null);
+            if (result.timedOut) {
                 return null;
             }
-            String text = decodeOutput(raw);
+            String text = decodeOutput(result.output);
             Pattern pattern = Pattern.compile(
                     "(?im)^\\s*" + Pattern.quote(valueName) + "\\s+REG_[A-Z_]+\\s+(.*?)\\s*$");
             Matcher matcher = pattern.matcher(text);

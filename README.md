@@ -26,18 +26,48 @@ DSH Pilot 是 dsh 在 IntelliJ IDEA 里的扩展，不内置 dsh 运行时，也
 - 提交信息生成会读取 `$DSH_HOME/profiles/web/cordis.patch.yml` 与 `$DSH_HOME/cordis.patch.yml` 中的默认模型路由；凭据按「进程 / 登录 shell 环境变量 → `$DSH_HOME/.credentials.yaml` → 项目 `.env` → `$DSH_HOME/.env`」的顺序解析。
 - Web 窗口由本机 `dsh --profile web` 提供界面与智能体能力，插件只负责启动进程、获取访问地址并加载到 IDE。
 
-## 环境要求
+## 前置条件（必读）
+
+插件不自带运行时环境，**使用前必须在本机安装 Node.js 与 dsh**；缺少任意一个，提交信息生成与 dsh Web 窗口都无法使用。插件不保存任何密钥。
 
 - IntelliJ 平台 2021.3 及以上版本（IntelliJ IDEA、PyCharm 等均可），并启用 Git 插件
-- 本机已安装 dsh **0.1.5 及以上版本**，且终端中可以直接执行：
-  ```bash
-  npm i -g @deepseek-ai/dsh
-  ```
-- Node.js 20 及以上版本
+- **Node.js 24.22.3+（或 26.13.1+）**：dsh 0.4 起要求该版本区间，node 版本过低会导致 dsh 启动后静默退出
+- **dsh 0.1.5 及以上版本**，且终端里可以直接执行 `dsh`
 - 已在 dsh 中配置好可用的模型、接口地址与 API 密钥
-- Web 窗口需要 IDE 支持 JCEF（部分发行版需启用 JCEF 插件）
+- dsh Web 窗口需要 IDE 支持 JCEF（部分发行版需启用 JCEF 插件）
 
-安装或修改 dsh / Node 环境变量后，如果插件仍提示未找到 dsh，重启 IDE 让插件重新探测即可；Windows 下如 dsh 安装在自定义目录，可设置环境变量 `DSH_PATH` 指向 `dsh.cmd` 的完整路径后重启 IDE。
+### 安装步骤（按需安装）
+
+终端里 `node -v` 与 `dsh --version` 都能正常输出版本时，可跳过本节。
+
+1. 安装 Node.js 24+
+
+   ```bash
+   nvm install 24        # 使用 nvm
+   # 或
+   brew install node     # macOS + Homebrew
+   ```
+
+   Windows 可用官方 LTS 安装包，或执行 `winget install OpenJS.NodeJS.LTS`。
+
+2. 安装 dsh
+
+   ```bash
+   npm i -g @deepseek-ai/dsh
+   ```
+
+3. 验证安装
+
+   ```bash
+   node -v        # 需 24.22.3+ 或 26.13.1+
+   dsh --version
+   ```
+
+4. 在终端执行 `dsh`，完成模型、接口地址与 API 密钥配置（插件复用这份配置，不再单独设置）。
+
+5. 回到 IDE，在 `Settings > Tools > DSH Pilot` 点「检测」确认 dsh 路径；若提示未找到，可手动填写 dsh 可执行文件路径，或设置环境变量 `DSH_PATH` 后重启 IDE。
+
+安装或修改 dsh / Node 环境变量后，如果插件仍提示未找到 dsh，重启 IDE 让插件重新探测即可。
 
 ## 安装方法
 

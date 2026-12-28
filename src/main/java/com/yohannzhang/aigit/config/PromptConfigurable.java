@@ -70,6 +70,14 @@ public class PromptConfigurable implements Configurable {
         dshPathPanel.add(dshButtons, BorderLayout.EAST);
 
         mainPanel = FormBuilder.createFormBuilder()
+                .addComponent(new JBLabel("<html><b>前置条件</b>：本插件不自带运行时，使用前必须在本机安装 "
+                        + "<b>Node.js 24.22.3+</b>（或 26.13.1+）和 <b>dsh</b>，否则提交信息生成与对话窗口都不可用。<br>"
+                        + "安装步骤：<br>"
+                        + "1. 安装 Node.js：<b>nvm install 24</b>（或 <b>brew install node</b>）<br>"
+                        + "2. 安装 dsh：<b>npm i -g @deepseek-ai/dsh</b><br>"
+                        + "3. 验证：终端执行 <b>node -v</b> 与 <b>dsh --version</b> 均能正常输出版本<br>"
+                        + "4. 在终端执行 <b>dsh</b> 完成模型与密钥配置（插件复用 dsh 的配置，不单独保存）</html>"))
+                .addSeparator(12)
                 .addLabeledComponent(new JBLabel("提示词模板:"), scroll, true)
                 .addComponent(new JBLabel("<html>占位符：<b>{diff}</b> 为代码变更，<b>{language}</b> 为输出语言；"
                         + "模板里缺少占位符时会自动补齐。</html>"))

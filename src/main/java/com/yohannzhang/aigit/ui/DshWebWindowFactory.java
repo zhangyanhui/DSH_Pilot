@@ -18,6 +18,7 @@ import com.intellij.ui.JBColor;
 import com.intellij.util.ui.UIUtil;
 import com.yohannzhang.aigit.dsh.DshRuntime;
 import com.yohannzhang.aigit.dsh.DshWebServer;
+import com.yohannzhang.aigit.dsh.DshWebSession;
 import org.cef.CefSettings;
 import org.cef.browser.CefBrowser;
 import org.cef.browser.CefFrame;
@@ -37,7 +38,6 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -50,46 +50,91 @@ public class DshWebWindowFactory implements ToolWindowFactory {
 
     @Override
     public void createToolWindowContent(@NotNull Project project, @NotNull ToolWindow toolWindow) {
+        if (toolWindow.getContentManager().getContentCount() > 0) {
+            return;
+        }
         toolWindow.setStripeTitle("DSH Pilot");
-        DshWebPanel panel = new DshWebPanel(project);
+        JComponent panel;
+        try {
+            panel = new DshWebPanel(project);
+        } catch (Throwable t) {
+            // IDE 缺少 JCEF 相关类时在构造阶段抛 NoClassDefFoundError，退回纯 Swing 提示页
+            LOGGER.warn("初始化 dsh Web 面板失败", t);
+            panel = new FallbackPanel(t);
+        }
         Content content = toolWindow.getContentManager().getFactory().createContent(panel, "", false);
-        content.setDisposer(panel);
+        content.setDisposer((Disposable) panel);
         toolWindow.getContentManager().addContent(content);
+    }
+
+    /**
+     * 纯 Swing 兜底页：不引用任何 JCEF 类，保证 IDE 缺少 JCEF 组件时仍能显示说明
+     */
+    private static final class FallbackPanel extends JPanel implements Disposable {
+        private FallbackPanel(Throwable error) {
+            super(new BorderLayout());
+            setBackground(UIUtil.getPanelBackground());
+            JTextArea area = new JTextArea();
+            area.setEditable(false);
+            area.setOpaque(false);
+            area.setLineWrap(true);
+            area.setWrapStyleWord(true);
+            area.setBorder(new EmptyBorder(24, 24, 24, 24));
+            area.setForeground(UIUtil.getContextHelpForeground());
+            area.setFont(UIUtil.getLabelFont().deriveFont(Font.PLAIN));
+            area.setText("dsh Web 窗口无法加载\n\n"
+                    + "当前 IDE 缺少 JCEF 内嵌浏览器组件或组件加载失败：\n" + error);
+            add(area, BorderLayout.CENTER);
+        }
+
+        @Override
+        public void dispose() {
+        }
     }
 
     private static final class DshWebPanel extends JPanel implements Disposable {
 
+        private static final String CARD_BROWSER = "browser";
+        private static final String CARD_SWING = "swing";
+        private static final int SLOW_START_HINT_MS = 8_000;
+        private static final int PAGE_LOAD_TIMEOUT_MS = 30_000;
+
         private final Project project;
+        private final CardLayout centerLayout;
         private final JPanel centerPanel;
         private final JPanel actionsPanel;
         private final JButton retryButton;
         private final JButton copyButton;
-        private final AtomicBoolean starting = new AtomicBoolean(false);
         private final AtomicInteger startGeneration = new AtomicInteger();
+        private final Object serverLock = new Object();
         private final List<String> consoleErrors = Collections.synchronizedList(new ArrayList<>());
+        private volatile DshWebServer activeServer;
         private volatile JBCefBrowser browser;
+        private volatile JBCefClient cefClient;
         private volatile CefLoadHandler loadHandler;
         private volatile CefDisplayHandler displayHandler;
         private volatile CefRequestHandler requestHandler;
         private volatile JcefLegacyCompat.LegacyRequestHandler compatHandler;
-        private volatile DshWebServer server;
         private volatile boolean disposed;
         private volatile boolean webLoaded;
+        private volatile boolean loadCompleted;
         private volatile boolean showingSwingPage;
-        private volatile String currentTitle;
         private volatile String currentDetail = "";
         private volatile boolean currentError;
         private volatile String lastDiagnostics = "";
         private volatile String lastExecutable;
+        private volatile Timer slowStartTimer;
+        private volatile Timer loadWatchdog;
         private JPanel swingPage;
         private JLabel swingTitleLabel;
-        private JTextArea swingDetailArea;
+        private JLabel swingDetailLabel;
 
         private DshWebPanel(Project project) {
             super(new BorderLayout());
             this.project = project;
 
-            centerPanel = new JPanel(new BorderLayout());
+            centerLayout = new CardLayout();
+            centerPanel = new JPanel(centerLayout);
             centerPanel.setBackground(UIUtil.getPanelBackground());
             add(centerPanel, BorderLayout.CENTER);
 
@@ -126,11 +171,12 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                 return;
             }
             try {
-                showPage("正在启动 dsh Web…", "首次启动需要准备 profile，请稍候", false, false);
+                beginLoading("首次启动需要准备 profile，请稍候");
             } catch (RuntimeException | LinkageError e) {
                 LOGGER.warn("加载占位页失败", e);
+                closeServer();
                 lastDiagnostics = buildDiagnostics("加载占位页失败: " + e, lastExecutable);
-                showSwingPage("JCEF 初始化失败", currentDetail, true, true);
+                showSwingPage("JCEF 初始化失败", "加载占位页失败: " + e, true, true);
             }
         }
 
@@ -152,17 +198,34 @@ public class DshWebWindowFactory implements ToolWindowFactory {
         private boolean initBrowser() {
             try {
                 JBCefClient client = JBCefApp.getInstance().createClient();
+                cefClient = client;
                 JBCefBrowser created = new JBCefBrowser(client, "about:blank");
+                browser = created;
                 CefLoadHandler handler = new CefLoadHandlerAdapter() {
                     @Override
                     public void onLoadEnd(CefBrowser cefBrowser, CefFrame frame, int httpStatusCode) {
                         if (disposed || !webLoaded || (frame != null && !frame.isMain())) {
                             return;
                         }
+                        String frameUrl = null;
+                        try {
+                            frameUrl = frame == null ? null : frame.getURL();
+                        } catch (Throwable ignored) {
+                            // 取不到 URL 时按正常加载完成处理
+                        }
+                        // 忽略浏览器创建时的 about:blank / 内部错误页等非 HTTP 加载，
+                        // 避免提前撤掉加载看门狗
+                        if (frameUrl != null && !frameUrl.startsWith("http://") && !frameUrl.startsWith("https://")) {
+                            return;
+                        }
+                        final int generation = startGeneration.get();
                         ApplicationManager.getApplication().invokeLater(() -> {
-                            if (!disposed && webLoaded) {
-                                injectAutoSelect();
+                            if (disposed || generation != startGeneration.get() || !webLoaded) {
+                                return;
                             }
+                            loadCompleted = true;
+                            stopLoadWatchdog();
+                            injectAutoSelect();
                         });
                     }
 
@@ -175,13 +238,15 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                         if (errorCode == ErrorCode.ERR_ABORTED) {
                             return;
                         }
-                        String message = "页面加载失败（" + errorCode + "）：" + errorText;
+                        final String message = "页面加载失败（" + errorCode + "）：" + errorText;
                         LOGGER.warn("[dsh web] " + message);
-                        lastDiagnostics = buildDiagnostics(message, lastExecutable);
+                        final int generation = startGeneration.get();
                         ApplicationManager.getApplication().invokeLater(() -> {
-                            if (!disposed) {
-                                showPage("dsh Web 页面加载失败", message, true, true);
+                            if (disposed || generation != startGeneration.get() || !webLoaded) {
+                                return;
                             }
+                            lastDiagnostics = buildDiagnostics(message, lastExecutable);
+                            showSwingPage("dsh Web 页面加载失败", message, true, true);
                         });
                     }
                 };
@@ -219,16 +284,13 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                 if (browserComponent instanceof JComponent) {
                     browserComponent.setBackground(UIUtil.getPanelBackground());
                 }
-                browser = created;
-                showingSwingPage = false;
-                centerPanel.removeAll();
-                centerPanel.add(browserComponent, BorderLayout.CENTER);
+                centerPanel.add(browserComponent, CARD_BROWSER);
                 centerPanel.revalidate();
                 centerPanel.repaint();
                 return true;
             } catch (RuntimeException | LinkageError e) {
+                disposeBrowser();
                 LOGGER.warn("JCEF 初始化失败", e);
-                currentTitle = "JCEF 初始化失败";
                 currentDetail = "当前 IDE 的 JCEF（内嵌浏览器）初始化失败：" + (e.getMessage() == null ? e.toString() : e.getMessage());
                 return false;
             }
@@ -236,7 +298,7 @@ public class DshWebWindowFactory implements ToolWindowFactory {
 
         private void injectAutoSelect() {
             JBCefBrowser current = browser;
-            String script = autoSelectScript();
+            String script = PREVIEW_FLASH_MASK_SCRIPT + autoSelectScript();
             if (current == null || current.getCefBrowser() == null || script.isEmpty()) {
                 return;
             }
@@ -248,8 +310,29 @@ public class DshWebWindowFactory implements ToolWindowFactory {
         }
 
         /**
+         * 切工程后 dsh 前端恢复预览面板时，文件内容还没到，会先渲染
+         * “Preview is not available for this file type yet.” 再切换成真实内容。
+         * 这里短暂隐藏该空状态，等预览真正加载出来或超时后再恢复，
+         * 避免每次切工程都闪一下不可用提示。
+         */
+        private static final String PREVIEW_FLASH_MASK_SCRIPT = "(function(){"
+                + "if(window.__dshPreviewMask)return;window.__dshPreviewMask=true;"
+                + "var style=document.createElement('style');"
+                + "style.textContent='[data-textpreview-unsupported]{visibility:hidden!important}';"
+                + "(document.head||document.documentElement).appendChild(style);"
+                + "var seen=false,ticks=0;"
+                + "var timer=setInterval(function(){"
+                + "ticks++;"
+                + "var el=document.querySelector('[data-textpreview-unsupported]');"
+                + "if(el)seen=true;"
+                // 空状态出现过又消失，说明预览已就绪，立即撤掉隐藏规则
+                + "if((seen&&!el)||ticks>40){clearInterval(timer);style.remove();}"
+                + "},250);})();";
+
+        /**
          * 注入脚本：页面停在「选择一个工作区」时，自动点开同名工作区条目。
-         * 纯 DOM 操作，找不到就什么都不做，不影响用户手动选择。
+         * 纯 DOM 操作：先看顶部「选择工作区」按钮当前指向哪个工作区，
+         * 不是当前工程就展开菜单并点选同名条目，找不到就什么都不做，不影响手动选择。
          */
         private String autoSelectScript() {
             String basePath = project.getBasePath();
@@ -262,43 +345,32 @@ public class DshWebWindowFactory implements ToolWindowFactory {
             return "(function(){"
                     + "if(window.__dshAutoWorkspace)return;window.__dshAutoWorkspace=true;"
                     + "var title=" + new com.google.gson.JsonPrimitive(title) + ";"
-                    + "var picked=false,expanded=false,sawSelector=false,ticks=0;"
-                    + "function hasSelector(){"
-                    + "if(!document.body)return false;"
-                    + "var text=document.body.innerText||\"\";"
-                    + "return text.indexOf(\"选择一个工作区\")>=0||text.indexOf(\"Select a workspace\")>=0;}"
-                    + "function expandRail(){"
-                    + "if(expanded)return;"
-                    + "var nodes=document.querySelectorAll('[aria-label],button');"
+                    + "var ticks=0,clickedAt=0;"
+                    + "function switcher(){"
+                    + "var nodes=document.querySelectorAll('[aria-label]');"
                     + "for(var i=0;i<nodes.length;i++){"
-                    + "var label=(nodes[i].getAttribute('aria-label')||nodes[i].textContent||'').trim();"
-                    + "if(label.indexOf('打开侧边栏')>=0||label.toLowerCase().indexOf('open sidebar')>=0){"
-                    + "nodes[i].click();expanded=true;return;}}}"
-                    + "function matches(el){"
-                    + "var aria=(el.getAttribute('aria-label')||'').trim();"
-                    + "if(aria===title)return true;"
-                    + "var own='';"
-                    + "for(var n=el.firstChild;n;n=n.nextSibling){if(n.nodeType===3)own+=n.nodeValue;}"
-                    + "if(own.trim()===title)return true;"
-                    + "return el.textContent.trim()===title;}"
-                    + "function stop(){"
-                    + "if(timer)clearInterval(timer);"
-                    + "if(observer)observer.disconnect();}"
-                    + "function pick(){"
-                    + "if(picked)return;"
-                    + "if(!hasSelector()){"
-                    + "if(sawSelector&&document.querySelector('[role=\"treeitem\"]')){picked=true;stop();}"
-                    + "return;}"
-                    + "sawSelector=true;"
-                    + "var items=document.querySelectorAll('[role=\"treeitem\"]');"
+                    + "var l=(nodes[i].getAttribute('aria-label')||'').trim().toLowerCase();"
+                    + "if(l==='选择工作区'||l==='select workspace'||l==='switch workspace')return nodes[i];}"
+                    + "return null;}"
+                    + "function isTargetOpen(){"
+                    + "var b=switcher();"
+                    + "if(!b)return null;"
+                    + "var t=(b.textContent||'').trim();"
+                    + "return t.indexOf(title)>=0;}"
+                    + "function step(){"
+                    + "if(ticks++>75){clearInterval(timer);return;}"
+                    + "var open=isTargetOpen();"
+                    + "if(open===null)return;"
+                    + "if(open){clearInterval(timer);return;}"
+                    + "var items=document.querySelectorAll('[role=\"menuitem\"]');"
                     + "for(var i=0;i<items.length;i++){"
-                    + "if(matches(items[i])){picked=true;items[i].click();stop();return;}}"
-                    + "expandRail();}"
-                    + "var timer=setInterval(function(){"
-                    + "if(ticks++>150){stop();return;}pick();},200);"
-                    + "var observer=new MutationObserver(pick);"
-                    + "if(document.body)observer.observe(document.body,{childList:true,subtree:true});"
-                    + "pick();"
+                    + "if((items[i].textContent||'').trim()===title){items[i].click();return;}}"
+                    // 菜单还没展开就点开切换器，2 秒内不重复点击，避免反复开关
+                    + "var now=Date.now();"
+                    + "if(now-clickedAt>2000){clickedAt=now;var b=switcher();if(b)b.click();}"
+                    + "}"
+                    + "var timer=setInterval(step,400);"
+                    + "step();"
                     + "})();";
         }
 
@@ -312,7 +384,7 @@ public class DshWebWindowFactory implements ToolWindowFactory {
             closeServer();
 
             if (browser == null) {
-                showPage("正在启动 dsh Web…", "正在重新检测 JCEF 并启动，请稍候", false, false);
+                showSwingPage("正在启动 dsh Web…", "正在重新检测 JCEF 并启动，请稍候", false, false);
                 if (!jcefSupported()) {
                     String detail = jcefUnsupportedMessage();
                     lastDiagnostics = buildDiagnostics(detail, null);
@@ -325,18 +397,24 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                     return;
                 }
             }
-            showPage("正在启动 dsh Web…", "正在重新检测 dsh 并启动，请稍候", false, false);
             startServer();
+            beginLoading("正在重新检测 dsh 并启动，请稍候");
+        }
+
+        private void beginLoading(String detail) {
+            showSwingPage("正在启动 dsh Web…", detail, false, false);
+            startSlowStartHint(startGeneration.get());
         }
 
         /**
          * 起 dsh web 并把带 token 的地址交给 JCEF
          */
         private void startServer() {
-            if (disposed || !starting.compareAndSet(false, true)) {
+            if (disposed) {
                 return;
             }
             final int generation = startGeneration.incrementAndGet();
+            final Path workingDir = workingDir();
             ApplicationManager.getApplication().executeOnPooledThread(() -> {
                 String executable = null;
                 try {
@@ -345,91 +423,226 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                     if (executable == null || executable.isBlank()) {
                         throw new IllegalStateException(DshRuntime.notFoundMessage());
                     }
-                    String basePath = project.getBasePath();
-                    Path workingDir = basePath == null ? Paths.get("") : Paths.get(basePath);
-                    DshWebServer started = DshWebServer.start(workingDir, executable);
-                    if (disposed || generation != startGeneration.get()) {
-                        started.close();
+                    if (isStale(generation)) {
                         return;
                     }
-                    server = started;
+                    // 真正打开工具窗时才把工程目录写进 dsh 工作区，避免后台启动改写用户配置
+                    DshWebServer.prepareWorkspace(workingDir);
+                    if (isStale(generation)) {
+                        return;
+                    }
+                    DshWebServer started = DshWebSession.acquire(workingDir);
+                    boolean accepted;
+                    synchronized (serverLock) {
+                        accepted = !disposed && generation == startGeneration.get();
+                        if (accepted) {
+                            activeServer = started;
+                        }
+                    }
+                    if (!accepted) {
+                        // 启动期间窗口已关闭或重试启动：归还进程，无人使用时由空闲超时回收
+                        DshWebSession.release(workingDir, started);
+                        return;
+                    }
                     String url = started.getUrl();
                     ApplicationManager.getApplication().invokeLater(() -> {
-                        if (disposed || generation != startGeneration.get()) {
+                        if (isStale(generation)) {
                             return;
                         }
-                        JcefLegacyCompat.LegacyRequestHandler compat = compatHandler;
-                        if (compat != null) {
-                            compat.setServerUrl(url);
-                        }
-                        webLoaded = true;
-                        currentTitle = null;
-                        currentDetail = "";
-                        currentError = false;
-                        actionsPanel.setVisible(false);
-                        JBCefBrowser current = browser;
-                        if (current != null) {
+                        try {
+                            JBCefBrowser current = browser;
+                            if (current == null) {
+                                throw new IllegalStateException("JCEF 浏览器未初始化");
+                            }
+                            JcefLegacyCompat.LegacyRequestHandler compat = compatHandler;
+                            if (compat != null) {
+                                compat.setServerUrl(url);
+                            }
+                            showBrowserPage();
+                            webLoaded = true;
+                            loadCompleted = false;
+                            actionsPanel.setVisible(false);
+                            startLoadWatchdog(generation);
                             current.loadURL(url);
+                        } catch (RuntimeException | LinkageError e) {
+                            LOGGER.warn("加载 dsh Web 页面失败", e);
+                            String message = e.getMessage() == null ? e.toString() : e.getMessage();
+                            lastDiagnostics = buildDiagnostics(message, lastExecutable);
+                            showSwingPage("dsh Web 页面加载失败", message, true, true);
                         }
                     });
-                } catch (Exception e) {
-                    LOGGER.warn("dsh web 启动失败", e);
-                    String message = e.getMessage() == null ? e.toString() : e.getMessage();
+                } catch (Throwable t) {
+                    if (isStale(generation)) {
+                        return;
+                    }
+                    LOGGER.warn("dsh web 启动失败", t);
+                    String message = t.getMessage() == null ? t.toString() : t.getMessage();
                     lastDiagnostics = buildDiagnostics(message, executable);
                     ApplicationManager.getApplication().invokeLater(() -> {
-                        if (disposed || generation != startGeneration.get()) {
+                        if (isStale(generation)) {
                             return;
                         }
-                        showPage("dsh Web 启动失败", message, true, true);
+                        showSwingPage("dsh Web 启动失败", message, true, true);
                     });
-                } finally {
-                    starting.set(false);
                 }
             });
         }
 
-        private void showPage(String title, String detail, boolean error, boolean showActions) {
-            currentTitle = title;
-            currentDetail = detail == null ? "" : detail;
-            currentError = error;
-            webLoaded = false;
-            actionsPanel.setVisible(showActions);
-            JBCefBrowser current = browser;
-            if (current == null) {
-                showSwingPage(title, currentDetail, error, showActions);
-                return;
-            }
-            if (showingSwingPage) {
-                showingSwingPage = false;
-                centerPanel.removeAll();
-                Component component = current.getComponent();
-                if (component != null) {
-                    centerPanel.add(component, BorderLayout.CENTER);
-                }
-                centerPanel.revalidate();
-                centerPanel.repaint();
-            }
-            current.loadHTML(page(title, currentDetail, error));
+        private boolean isStale(int generation) {
+            return disposed || generation != startGeneration.get();
+        }
+
+        private void showBrowserPage() {
+            stopSlowStartHint();
+            showingSwingPage = false;
+            centerLayout.show(centerPanel, CARD_BROWSER);
+            centerPanel.revalidate();
+            centerPanel.repaint();
         }
 
         private void showSwingPage(String title, String detail, boolean error, boolean showActions) {
-            currentTitle = title;
+            stopSlowStartHint();
+            stopLoadWatchdog();
             currentDetail = detail == null ? "" : detail;
             currentError = error;
             webLoaded = false;
+            loadCompleted = false;
             actionsPanel.setVisible(showActions);
             if (swingPage == null) {
                 swingPage = buildSwingPage();
             }
+            if (swingPage.getParent() != centerPanel) {
+                centerPanel.add(swingPage, CARD_SWING);
+            }
             swingTitleLabel.setText(title);
-            swingDetailArea.setText(currentDetail);
-            swingDetailArea.setCaretPosition(0);
+            String display = currentDetail;
+            if (display.length() > 2000) {
+                display = display.substring(0, 2000) + "…";
+            }
+            swingDetailLabel.setText(toCenteredHtml(display));
             applySwingTheme();
             showingSwingPage = true;
-            centerPanel.removeAll();
-            centerPanel.add(swingPage, BorderLayout.CENTER);
+            centerLayout.show(centerPanel, CARD_SWING);
             centerPanel.revalidate();
             centerPanel.repaint();
+        }
+
+        private static String toCenteredHtml(String text) {
+            List<String> lines = new ArrayList<>();
+            String normalized = text == null ? "" : text;
+            for (String rawLine : normalized.split("\n", -1)) {
+                if (rawLine.isEmpty()) {
+                    lines.add("");
+                    continue;
+                }
+                int start = 0;
+                while (start < rawLine.length()) {
+                    int end = Math.min(rawLine.length(), start + 42);
+                    lines.add(rawLine.substring(start, end));
+                    start = end;
+                }
+            }
+            boolean truncated = false;
+            if (lines.size() > 16) {
+                lines = new ArrayList<>(lines.subList(0, 16));
+                truncated = true;
+            }
+            StringBuilder html = new StringBuilder("<html><center>");
+            for (int i = 0; i < lines.size(); i++) {
+                if (i > 0) {
+                    html.append("<br>");
+                }
+                html.append(escapeHtml(lines.get(i)));
+            }
+            if (truncated) {
+                if (!lines.isEmpty()) {
+                    html.append("<br>");
+                }
+                html.append("…");
+            }
+            html.append("</center></html>");
+            return html.toString();
+        }
+
+        private static String escapeHtml(String value) {
+            StringBuilder out = new StringBuilder(value.length());
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                switch (c) {
+                    case '&':
+                        out.append("&amp;");
+                        break;
+                    case '<':
+                        out.append("&lt;");
+                        break;
+                    case '>':
+                        out.append("&gt;");
+                        break;
+                    case '"':
+                        out.append("&quot;");
+                        break;
+                    default:
+                        out.append(c);
+                        break;
+                }
+            }
+            return out.toString();
+        }
+
+        private void startSlowStartHint(int generation) {
+            stopSlowStartHint();
+            Timer timer = new Timer(SLOW_START_HINT_MS, e -> {
+                slowStartTimer = null;
+                if (disposed || generation != startGeneration.get() || webLoaded || !showingSwingPage) {
+                    return;
+                }
+                actionsPanel.setVisible(true);
+                if (swingDetailLabel != null) {
+                    String text = currentDetail + "\n\n启动时间较长，可以继续等待，或点击下方“重试启动”。";
+                    swingDetailLabel.setText(toCenteredHtml(text));
+                }
+                if (swingPage != null) {
+                    swingPage.revalidate();
+                    swingPage.repaint();
+                }
+            });
+            timer.setRepeats(false);
+            slowStartTimer = timer;
+            timer.start();
+        }
+
+        private void stopSlowStartHint() {
+            Timer timer = slowStartTimer;
+            slowStartTimer = null;
+            if (timer != null) {
+                timer.stop();
+            }
+        }
+
+        private void startLoadWatchdog(int generation) {
+            stopLoadWatchdog();
+            Timer timer = new Timer(PAGE_LOAD_TIMEOUT_MS, e -> {
+                loadWatchdog = null;
+                if (disposed || generation != startGeneration.get() || !webLoaded || loadCompleted) {
+                    return;
+                }
+                String message = "dsh Web 进程已启动，但页面在 " + (PAGE_LOAD_TIMEOUT_MS / 1000)
+                        + " 秒内未加载完成，可能是本地端口无法访问或 JCEF 渲染异常。";
+                LOGGER.warn("[dsh web] " + message);
+                lastDiagnostics = buildDiagnostics(message, lastExecutable);
+                showSwingPage("dsh Web 页面加载超时", message, true, true);
+            });
+            timer.setRepeats(false);
+            loadWatchdog = timer;
+            timer.start();
+        }
+
+        private void stopLoadWatchdog() {
+            Timer timer = loadWatchdog;
+            loadWatchdog = null;
+            if (timer != null) {
+                timer.stop();
+            }
         }
 
         private JPanel buildSwingPage() {
@@ -440,24 +653,17 @@ public class DshWebWindowFactory implements ToolWindowFactory {
             box.setOpaque(false);
             swingTitleLabel = new JLabel("", SwingConstants.CENTER);
             swingTitleLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
-            swingDetailArea = new JTextArea();
-            swingDetailArea.setEditable(false);
-            swingDetailArea.setOpaque(false);
-            swingDetailArea.setLineWrap(true);
-            swingDetailArea.setWrapStyleWord(true);
-            swingDetailArea.setBorder(null);
-            swingDetailArea.setRows(3);
-            swingDetailArea.setColumns(42);
-            swingDetailArea.setAlignmentX(Component.CENTER_ALIGNMENT);
+            swingDetailLabel = new JLabel("", SwingConstants.CENTER);
+            swingDetailLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
             box.add(swingTitleLabel);
             box.add(Box.createVerticalStrut(10));
-            box.add(swingDetailArea);
+            box.add(swingDetailLabel);
             pagePanel.add(box);
             return pagePanel;
         }
 
         private void applySwingTheme() {
-            if (swingPage == null || swingTitleLabel == null || swingDetailArea == null) {
+            if (swingPage == null || swingTitleLabel == null || swingDetailLabel == null) {
                 return;
             }
             Color background = UIUtil.getPanelBackground();
@@ -470,9 +676,10 @@ public class DshWebWindowFactory implements ToolWindowFactory {
             swingPage.setBackground(background);
             swingTitleLabel.setFont(font.deriveFont(Font.BOLD, fontSize + 1f));
             swingTitleLabel.setForeground(accent);
-            swingDetailArea.setFont(font.deriveFont((float) Math.max(12, fontSize - 1)));
-            swingDetailArea.setForeground(muted);
-            swingDetailArea.setBackground(background);
+            swingDetailLabel.setFont(font.deriveFont((float) Math.max(12, fontSize - 1)));
+            swingDetailLabel.setForeground(muted);
+            swingDetailLabel.setBackground(background);
+            swingDetailLabel.setOpaque(false);
         }
 
         /**
@@ -492,11 +699,6 @@ public class DshWebWindowFactory implements ToolWindowFactory {
             }
             if (showingSwingPage) {
                 applySwingTheme();
-                return;
-            }
-            String title = currentTitle;
-            if (!webLoaded && title != null && current != null) {
-                current.loadHTML(page(title, currentDetail, currentError));
             }
         }
 
@@ -554,6 +756,8 @@ public class DshWebWindowFactory implements ToolWindowFactory {
             sb.append("前端兼容模式: ").append(compatHandler != null ? "已启用" : "未启用").append('\n');
             sb.append("dsh 路径: ")
                     .append(executable == null || executable.isBlank() ? "未找到" : executable).append('\n');
+            sb.append("用户目录: ").append(System.getProperty("user.home", "")).append('\n');
+            appendEnv(sb, "PATH");
             appendEnv(sb, "DSH_PATH");
             appendEnv(sb, "DSH_HOME");
             sb.append("错误信息: ").append(sanitize(message == null ? "" : message));
@@ -579,96 +783,117 @@ public class DshWebWindowFactory implements ToolWindowFactory {
         }
 
         /**
-         * 启动中/失败时的占位页，颜色、字体跟随当前 IDE 主题
+         * 立刻回收 dsh 进程：重试启动或 JCEF 不可用时使用；
+         * 正常关闭窗口不杀进程，交给 session 空闲回收，下次打开可以秒进
          */
-        private static String page(String title, String detail, boolean error) {
-            Color background = UIUtil.getPanelBackground();
-            Color foreground = UIUtil.getLabelForeground();
-            Color muted = UIUtil.getContextHelpForeground();
-            Color accent = error
-                    ? JBColor.namedColor("Notification.errorForeground", new Color(0xC7222D))
-                    : JBColor.namedColor("Link.activeForeground", new Color(0x2470B3));
-            Font font = UIUtil.getLabelFont();
-            int fontSize = Math.max(12, font.getSize());
-            String family = font.getFamily()
-                    .replace("'", "").replace("\"", "").replace("<", "").replace(">", "");
-            String fontStack = "'" + family + "',-apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
-            return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
-                    + "html,body{height:100%;margin:0;background:" + hex(background) + ";color:" + hex(foreground)
-                    + ";font:" + fontSize + "px/1.6 " + fontStack + "}"
-                    + ".box{height:100%;display:flex;flex-direction:column;align-items:center;"
-                    + "justify-content:center;gap:10px;padding:24px;box-sizing:border-box;text-align:center}"
-                    + ".title{font-size:" + (fontSize + 1) + "px;font-weight:600;color:" + hex(accent) + "}"
-                    + ".detail{font-size:" + Math.max(12, fontSize - 1) + "px;color:" + hex(muted)
-                    + ";max-width:520px;word-break:break-word;white-space:pre-wrap}"
-                    + "</style></head><body><div class=\"box\"><div class=\"title\">" + escape(title)
-                    + "</div><div class=\"detail\">" + escape(detail) + "</div></div></body></html>";
-        }
-
-        private static String hex(Color color) {
-            Color value = color == null ? Color.GRAY : color;
-            return String.format("#%02x%02x%02x", value.getRed(), value.getGreen(), value.getBlue());
-        }
-
-        private static String escape(String text) {
-            if (text == null) {
-                return "";
-            }
-            return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-        }
-
         private void closeServer() {
-            startGeneration.incrementAndGet();
-            DshWebServer current = server;
-            server = null;
-            if (current != null) {
-                current.close();
+            synchronized (serverLock) {
+                startGeneration.incrementAndGet();
+                activeServer = null;
             }
+            // invalidate 内部异步关闭进程，可在 EDT 直接调用
+            DshWebSession.invalidate(workingDir());
+        }
+
+        private Path workingDir() {
+            String basePath = project.getBasePath();
+            return basePath == null ? Paths.get(".") : Paths.get(basePath);
         }
 
         @Override
         public void dispose() {
-            disposed = true;
-            closeServer();
+            DshWebServer server;
+            synchronized (serverLock) {
+                disposed = true;
+                startGeneration.incrementAndGet();
+                server = activeServer;
+                activeServer = null;
+            }
+            if (server != null) {
+                // 保留 dsh 进程，下次打开工具窗直接复用
+                DshWebSession.release(workingDir(), server);
+            }
+            stopSlowStartHint();
+            stopLoadWatchdog();
+            disposeBrowser();
+        }
+
+        /**
+         * 释放 JCEF 资源：先摘掉自己挂的 handler，再销毁浏览器与自定义 client
+         * （JBCefBrowser.dispose() 不会销毁非默认 client，不单独释放会泄漏原生回调）
+         */
+        private void disposeBrowser() {
             JBCefBrowser current = browser;
+            JBCefClient client = cefClient;
             browser = null;
+            cefClient = null;
             if (current != null) {
-                CefBrowser cefBrowser = current.getCefBrowser();
+                CefBrowser cefBrowser = null;
+                try {
+                    cefBrowser = current.getCefBrowser();
+                } catch (Throwable ignored) {
+                    // 浏览器已销毁时忽略
+                }
                 if (cefBrowser != null) {
-                    CefLoadHandler lh = loadHandler;
-                    loadHandler = null;
-                    if (lh != null) {
-                        try {
-                            current.getJBCefClient().removeLoadHandler(lh, cefBrowser);
-                        } catch (Exception ignored) {
-                            // 浏览器已销毁时忽略
-                        }
-                    }
-                    CefDisplayHandler dh = displayHandler;
-                    displayHandler = null;
-                    if (dh != null) {
-                        try {
-                            current.getJBCefClient().removeDisplayHandler(dh, cefBrowser);
-                        } catch (Exception ignored) {
-                            // 浏览器已销毁时忽略
-                        }
-                    }
-                    CefRequestHandler rh = requestHandler;
-                    requestHandler = null;
-                    if (rh != null) {
-                        try {
-                            current.getJBCefClient().removeRequestHandler(rh, cefBrowser);
-                        } catch (Exception ignored) {
-                            // 浏览器已销毁时忽略
-                        }
+                    try {
+                        removeHandlers(current.getJBCefClient(), cefBrowser);
+                    } catch (Throwable ignored) {
+                        // 浏览器已销毁时忽略
                     }
                 }
-                current.dispose();
+                try {
+                    current.dispose();
+                } catch (Throwable t) {
+                    LOGGER.info("释放 JCEF 浏览器失败: " + t.getMessage());
+                }
+            }
+            if (client != null) {
+                try {
+                    if (!client.isDisposed()) {
+                        client.dispose();
+                    }
+                } catch (Throwable t) {
+                    LOGGER.info("释放 JCEF 客户端失败: " + t.getMessage());
+                }
             }
             JcefLegacyCompat.LegacyRequestHandler compat = compatHandler;
             compatHandler = null;
             if (compat != null) {
-                compat.clear();
+                try {
+                    compat.clear();
+                } catch (Throwable ignored) {
+                    // 清理兼容处理器失败不影响释放
+                }
+            }
+        }
+
+        private void removeHandlers(JBCefClient client, CefBrowser cefBrowser) {
+            CefLoadHandler lh = loadHandler;
+            loadHandler = null;
+            if (lh != null) {
+                try {
+                    client.removeLoadHandler(lh, cefBrowser);
+                } catch (Exception ignored) {
+                    // 浏览器已销毁时忽略
+                }
+            }
+            CefDisplayHandler dh = displayHandler;
+            displayHandler = null;
+            if (dh != null) {
+                try {
+                    client.removeDisplayHandler(dh, cefBrowser);
+                } catch (Exception ignored) {
+                    // 浏览器已销毁时忽略
+                }
+            }
+            CefRequestHandler rh = requestHandler;
+            requestHandler = null;
+            if (rh != null) {
+                try {
+                    client.removeRequestHandler(rh, cefBrowser);
+                } catch (Exception ignored) {
+                    // 浏览器已销毁时忽略
+                }
             }
         }
     }

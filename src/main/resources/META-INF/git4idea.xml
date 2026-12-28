@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <idea-plugin>
     <depends>Git4Idea</depends>
-</idea-plugin> 
+    <actions>
+        <!-- Declare the action for manual commit message generation -->
+        <action id="AICommitMessage.Generate"
+                class="com.yohannzhang.aigit.action.GenerateCommitMessageAction"
+                text="Generate AI Commit Message"
+                icon="/icons/git-commit-logo.svg"
+                description="Generate a commit message using dsh">
+            <add-to-group group-id="Vcs.MessageActionGroup" anchor="first"/>
+        </action>
+    </actions>
+</idea-plugin>

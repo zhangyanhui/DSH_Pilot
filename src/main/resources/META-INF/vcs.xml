@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <idea-plugin>
     <depends>com.intellij.modules.vcs</depends>
-</idea-plugin> 
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- 每个工程一份的提交信息生成状态，仅在启用 VCS 的 IDE 中注册 -->
+        <projectService serviceImplementation="com.yohannzhang.aigit.service.CommitMessageGenerationService"/>
+    </extensions>
+</idea-plugin>

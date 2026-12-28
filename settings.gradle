@@ -1,5 +1,7 @@
 pluginManagement {
     repositories {
+        // 国内网络无法直连 plugins.gradle.org 时，用阿里云镜像解析插件
+        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
         mavenCentral()
         gradlePluginPortal()
     }

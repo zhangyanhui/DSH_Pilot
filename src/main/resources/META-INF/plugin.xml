@@ -5,26 +5,75 @@
     <name>DSH Pilot</name>
 
     <vendor email="yohannzhang@qq.com">yohannzhang</vendor>
-    <version>2.4.2</version>
+    <version>2.5.4</version>
 
     <description>
         <![CDATA[
-        DSH Pilot is a JetBrains IDE extension for dsh (DeepSeek Harness), bringing AI commit messages and the dsh Web agent UI into IntelliJ IDEA, PyCharm and other JetBrains IDEs. The plugin stores no credentials and reuses local dsh configuration.
-        <ul>
-            <li><b>AI Commit Message</b>: generates a conventional commit message with the current branch prefix from selected Git changes, ending with <code>【AI辅助】</code>; supports custom prompts and output language.</li>
-            <li><b>dsh Web Window</b>: opens the dsh Web UI in a tool window with the current project as workspace, following the IDE theme with retry and diagnostics on failure.</li>
-        </ul>
-        <p><b>Requires:</b> IntelliJ Platform 2021.3+ (IntelliJ IDEA / PyCharm, etc.), dsh 0.1.5+ runnable in terminal (<code>npm i -g @deepseek-ai/dsh</code>), Node.js 20+, and a model configured in dsh.</p>
-
-        <hr/>
-
         <h3>DSH Pilot — JetBrains IDE 的 dsh 扩展</h3>
         <p>把 <b>dsh（DeepSeek Harness）</b>接入 IntelliJ IDEA、PyCharm 等 JetBrains IDE，模型、接口地址与密钥沿用本机 dsh 配置，插件不保存密钥。</p>
         <ul>
             <li><b>AI 提交信息</b>：根据 Git 变更生成带分支前缀和 <code>【AI辅助】</code> 后缀的规范提交信息，支持自定义提示词与输出语言。</li>
             <li><b>dsh Web 窗口</b>：在 IDE 内直接使用 dsh Web UI 并自动打开当前项目，支持主题适配、失败重试与诊断复制。</li>
         </ul>
-        <p><b>前置条件：</b>IntelliJ 平台 2021.3 及以上版本（IntelliJ IDEA / PyCharm 等），终端可执行 dsh 0.1.5+（<code>npm i -g @deepseek-ai/dsh</code>），Node.js 20+，且已在 dsh 中配置模型。</p>
+        <h3>与 dsh 的关系</h3>
+        <p>DSH Pilot 是本机 dsh 在 IDE 里的外壳，不是独立的 AI 客户端，也不替代 dsh：</p>
+        <ul>
+            <li>插件不自带运行时、不维护模型设置：模型、接口地址与 API 密钥全部来自 dsh 自己的配置（<code>$DSH_HOME</code> 或 <code>~/.dsh</code>，以及登录 shell 的环境变量）。</li>
+            <li><b>AI 提交信息</b>：把当前变更交给 <code>dsh --profile headless</code> 执行一次性任务，再把结果填回提交框，插件不直连任何模型接口。</li>
+            <li><b>dsh Web 窗口</b>：启动本机 <code>dsh --profile web</code>，用 JCEF 工具窗加载它的 Web UI，并把当前 IDE 工程选为 dsh 工作区；智能体能力、工具与会话均由 dsh 提供。</li>
+            <li>卸载插件不会影响 dsh；升级 dsh 后只需重启 IDE。在 dsh 里配置一次，终端与 IDE 共用同一套配置。</li>
+        </ul>
+        <h3>安装前环境依赖（必查）</h3>
+        <p>插件不自带运行时、不保存密钥，所有能力都经由本机 dsh 提供。安装前请逐项确认：</p>
+        <ul>
+            <li><b>IDE</b>：IntelliJ 平台 2021.3 及以上（IntelliJ IDEA / PyCharm / WebStorm 等），并启用 Git 插件；dsh Web 窗口还要求 IDE 构建支持 JCEF。</li>
+            <li><b>Node.js 24.22.3+（或 26.13.1+）</b>：dsh 0.4 的硬性要求，版本过低时 dsh 会启动后静默退出。检查命令：<code>node -v</code>。</li>
+            <li><b>dsh 0.1.5+</b>：已全局安装且终端可直接执行。检查命令：<code>dsh --version</code>。</li>
+            <li><b>dsh 内已配置模型</b>（模型、接口地址、API 密钥），或在登录 shell 中导出了 API 密钥；插件没有独立的模型设置。</li>
+            <li><b>可访问 npm 源</b>：安装 dsh 时需要联网下载依赖。</li>
+        </ul>
+        <p><b>安装步骤</b>（终端里 <code>node -v</code> 与 <code>dsh --version</code> 都能正常输出版本可跳过）：</p>
+        <ol>
+            <li>安装 Node.js 24+：<code>nvm install 24</code> 或 <code>brew install node</code>（Windows 可用官方 LTS 安装包或 <code>winget install OpenJS.NodeJS.LTS</code>）；</li>
+            <li>安装 dsh：<code>npm i -g @deepseek-ai/dsh</code>；</li>
+            <li>验证：在终端执行 <code>node -v</code>、<code>dsh --version</code>，均能正常输出版本；</li>
+            <li>在终端执行 <code>dsh</code> 完成模型与密钥配置，插件会复用这份配置。</li>
+        </ol>
+        <p>安装后可在 <b>Settings &gt; Tools &gt; DSH Pilot</b> 中查看 dsh 路径并点「检测」确认；找不到时可手动填写 dsh 可执行文件路径。</p>
+
+        <hr/>
+
+        <h3>DSH Pilot — a dsh extension for JetBrains IDEs</h3>
+        <p>DSH Pilot brings <b>dsh (DeepSeek Harness)</b> into IntelliJ IDEA, PyCharm and other JetBrains IDEs. Model, endpoint and API key follow your local dsh configuration; the plugin stores no credentials.</p>
+        <ul>
+            <li><b>AI Commit Message</b>: generates a conventional commit message with the current branch prefix from selected Git changes, ending with <code>【AI辅助】</code>; supports custom prompts and output language.</li>
+            <li><b>dsh Web Window</b>: opens the dsh Web UI in a tool window with the current project as workspace, following the IDE theme with retry and diagnostics on failure.</li>
+        </ul>
+        <h3>Relationship with dsh</h3>
+        <p>DSH Pilot is an IDE shell around your local dsh — not a standalone AI client and not a replacement for dsh:</p>
+        <ul>
+            <li>The plugin bundles no runtime and keeps no model settings: model, endpoint and API key all come from your dsh configuration (<code>$DSH_HOME</code> or <code>~/.dsh</code>, plus login-shell environment variables).</li>
+            <li><b>AI commit message</b>: runs a one-off <code>dsh --profile headless</code> task with the current diff and writes the result into the commit message box; it never calls model APIs directly.</li>
+            <li><b>dsh Web window</b>: starts your local <code>dsh --profile web</code> and loads its Web UI in a JCEF tool window, selecting the current IDE project as the dsh workspace. Agent capabilities, tools and sessions are all provided by dsh itself.</li>
+            <li>Uninstalling the plugin never affects dsh; after upgrading dsh just restart the IDE. Configure dsh once and both the terminal and the IDE share the same configuration.</li>
+        </ul>
+        <h3>Before installing: required environment</h3>
+        <p>The plugin bundles no runtime and stores no credentials — everything runs through your local dsh. Check each item before installing:</p>
+        <ul>
+            <li><b>IDE</b>: IntelliJ Platform 2021.3 or newer (IntelliJ IDEA, PyCharm, WebStorm, etc.) with the Git plugin enabled; the dsh Web window additionally needs a JCEF-capable IDE build.</li>
+            <li><b>Node.js 24.22.3+ (or 26.13.1+)</b> — required by dsh 0.4. A lower Node.js version makes dsh exit immediately without any message. Check: <code>node -v</code>.</li>
+            <li><b>dsh 0.1.5+</b> installed globally and runnable in a terminal. Check: <code>dsh --version</code>.</li>
+            <li><b>A model configured in dsh</b> (model, endpoint and API key), or the API key exported in your login shell. The plugin has no model settings of its own.</li>
+            <li><b>Network access to the npm registry</b> while installing dsh.</li>
+        </ul>
+        <p><b>Install steps</b> (skip if <code>node -v</code> and <code>dsh --version</code> already work in your terminal):</p>
+        <ol>
+            <li>Install Node.js 24+: <code>nvm install 24</code> or <code>brew install node</code> (Windows: use the official LTS installer or <code>winget install OpenJS.NodeJS.LTS</code>);</li>
+            <li>Install dsh: <code>npm i -g @deepseek-ai/dsh</code>;</li>
+            <li>Verify: <code>node -v</code> and <code>dsh --version</code> both print a version;</li>
+            <li>Configure the model in a terminal by running <code>dsh</code> — the plugin reuses that configuration.</li>
+        </ol>
+        <p>After installing, open <b>Settings &gt; Tools &gt; DSH Pilot</b> and click "Detect" to confirm the dsh path; if it is not found, fill in the dsh executable path manually.</p>
     ]]>
     </description>
 
@@ -52,23 +101,11 @@
                     factoryClass="com.yohannzhang.aigit.ui.DshWebWindowFactory"/>
     </extensions>
 
-    <actions>
-
-        <!-- Declare the action for manual commit message generation -->
-        <action id="AICommitMessage.Generate"
-                class="com.yohannzhang.aigit.action.GenerateCommitMessageAction"
-                text="Generate AI Commit Message"
-                icon="/icons/git-commit-logo.svg"
-                description="Generate a commit message using dsh">
-            <add-to-group group-id="Vcs.MessageActionGroup" anchor="first"/>
-        </action>
-
-    </actions>
-
 
     <change-notes>
         <![CDATA[
         <ul>
+            <li>移除已弃用的图标加载调用与对 <code>AnAction.update</code> 的直接调用，消除插件验证中的 deprecated API 与 override-only API 警告。</li>
             <li>修复 IntelliJ 2021.3（build 213，包括 PyCharm 2021.3）打开 dsh Web 窗口白屏：兼容旧版 JCEF（Chromium 89）无法解析的 class static block、现代 JS API（Promise.withResolvers、AbortSignal.any、structuredClone 等）与新正则语法，并补充脚本注入拦截；JCEF 不可用或初始化失败时展示带重试与诊断信息的说明页。</li>
             <li>优化首次打开 dsh Web 窗口的加载速度：dsh 进程启动与 JCEF 初始化并行，自动选工作区改为页面加载完成后立即注入并缩短轮询间隔。</li>
             <li>兼容 IntelliJ 平台 2021.3（build 213）及以上版本，包括 PyCharm 2021.3+；移除对 Java 插件的强制依赖，改为 Java 11 字节码。</li>
@@ -88,6 +125,7 @@
 
         <h3>Changelog</h3>
         <ul>
+            <li>Replaced the deprecated icon loading call and removed direct <code>AnAction.update</code> invocations to eliminate deprecated API and override-only API warnings in plugin verification.</li>
             <li>Fix blank dsh Web window on IntelliJ 2021.3 (build 213, including PyCharm 2021.3): old JCEF (Chromium 89) cannot parse class static blocks, newer JS APIs (Promise.withResolvers, AbortSignal.any, structuredClone, etc.) or modern regex syntax; scripts are now intercepted and rewritten with polyfills, and JCEF failures show a retryable diagnostics page instead of a blank panel.</li>
             <li>Faster first open of the dsh Web window: dsh process startup now overlaps JCEF initialization, and auto workspace selection is injected as soon as the page finishes loading with a shorter polling interval.</li>
             <li>Support IntelliJ Platform 2021.3 (build 213) and newer, including PyCharm 2021.3+; drop the mandatory Java plugin dependency and target Java 11 bytecode.</li>

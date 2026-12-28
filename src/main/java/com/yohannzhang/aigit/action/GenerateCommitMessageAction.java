@@ -19,6 +19,8 @@ import com.intellij.openapi.vcs.ui.CommitMessage;
 import com.intellij.vcs.commit.AbstractCommitWorkflowHandler;
 import com.yohannzhang.aigit.config.PromptSettings;
 import com.yohannzhang.aigit.constant.Constants;
+import com.yohannzhang.aigit.dsh.DshRuntime;
+import com.yohannzhang.aigit.service.CommitMessageGenerationService;
 import com.yohannzhang.aigit.service.CommitMessageService;
 import com.yohannzhang.aigit.util.GItCommitUtil;
 import com.yohannzhang.aigit.util.IdeaDialogUtil;
@@ -29,13 +31,13 @@ import git4idea.repo.GitRepositoryManager;
 import org.jetbrains.annotations.NotNull;
 
 import javax.swing.*;
+import java.awt.event.InputEvent;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -64,13 +66,16 @@ public class GenerateCommitMessageAction extends AnAction {
             "(?i)^[\\s\\-*•·>#]*(?:[【\\[]?\\s*AI\\s*辅助\\s*[】\\]]?|generated\\s+by\\s+ai|ai-generated)[\\s*＊]*$");
     private static final Pattern AI_FOOTER_SUFFIX_PATTERN = Pattern.compile(
             "(?i)(?:\\s*[【\\[]\\s*AI\\s*辅助\\s*[】\\]]|\\s+AI\\s*辅助\\s*[*＊])[\\s*＊]*$");
-    private volatile boolean isProcessing = false;
-    private final AtomicReference<ProgressIndicator> currentIndicator = new AtomicReference<>();
-    private final AtomicReference<CommitMessage> currentCommitMessage = new AtomicReference<>();
     
     // 定义默认图标和处理中图标
-    private static final Icon DEFAULT_ICON = IconLoader.getIcon("/icons/git-commit-logo.svg", GenerateCommitMessageAction.class);
+    private static final Icon DEFAULT_ICON = loadDefaultIcon();
     private static final Icon PROCESSING_ICON = AllIcons.Actions.StopRefresh;
+
+    private static Icon loadDefaultIcon() {
+        Icon icon = IconLoader.findIcon("/icons/git-commit-logo.svg",
+                GenerateCommitMessageAction.class.getClassLoader());
+        return icon != null ? icon : AllIcons.Actions.Commit;
+    }
 
     public GenerateCommitMessageAction() {
         super(DEFAULT_TEXT, "Generate commit message using AI", DEFAULT_ICON);
@@ -85,106 +90,39 @@ public class GenerateCommitMessageAction extends AnAction {
         return commitMessage;
     }
 
-    private void updateButtonUI(AnActionEvent e) {
-        if (e.getInputEvent() != null && e.getInputEvent().getSource() instanceof ActionButton) {
-            SwingUtilities.invokeLater(() -> {
-                ActionButton button = (ActionButton) e.getInputEvent().getSource();
-                button.repaint();
-                button.updateUI();
-            });
-        }
-
-    }
-
-    private void setProcessingState(AnActionEvent e, boolean processing) {
-        isProcessing = processing;
-        ApplicationManager.getApplication().invokeLater(() -> {
-            // 更新事件的presentation
-            Presentation presentation = e.getPresentation();
-            presentation.setDescription(processing ? PROCESSING_TEXT : DEFAULT_TEXT);
-            presentation.setText(processing ? PROCESSING_TEXT : DEFAULT_TEXT);
-            presentation.setIcon(processing ? PROCESSING_ICON : DEFAULT_ICON);
-            presentation.setEnabled(true);
-
-            // 更新模板presentation
-            Presentation templatePresentation = getTemplatePresentation();
-            templatePresentation.setDescription(processing ? PROCESSING_TEXT : DEFAULT_TEXT);
-            templatePresentation.setText(processing ? PROCESSING_TEXT : DEFAULT_TEXT);
-            templatePresentation.setIcon(processing ? PROCESSING_ICON : DEFAULT_ICON);
-            templatePresentation.setEnabled(true);
-
-            updateButtonUI(e);
-        });
-    }
-
-    private void restoreButtonState(AnActionEvent e, boolean clearOutput) {
-        ApplicationManager.getApplication().invokeLater(() -> {
-            isProcessing = false;
-            currentIndicator.set(null);
-
-            // 如果需要清空输出
-            if (clearOutput && currentCommitMessage.get() != null) {
-                currentCommitMessage.get().setCommitMessage("");
-            }
-            currentCommitMessage.set(null);
-
-            // 更新事件的presentation
-            Presentation presentation = e.getPresentation();
-            presentation.setDescription(DEFAULT_TEXT);
-            presentation.setText(DEFAULT_TEXT);
-            presentation.setIcon(DEFAULT_ICON);
-            presentation.setEnabled(true);
-
-            // 更新模板presentation
-            Presentation templatePresentation = getTemplatePresentation();
-            templatePresentation.setDescription(DEFAULT_TEXT);
-            templatePresentation.setText(DEFAULT_TEXT);
-            templatePresentation.setIcon(DEFAULT_ICON);
-            templatePresentation.setEnabled(true);
-
-            // 触发 update 方法刷新整体状态
-            GenerateCommitMessageAction.this.update(e);
-
-            // 额外的UI更新以确保图标恢复
-            SwingUtilities.invokeLater(() -> {
-                if (e.getPresentation().getIcon() != DEFAULT_ICON) {
-                    GenerateCommitMessageAction.this.update(e); // 再次触发更新
-                    updateButtonUI(e);
-                }
-            });
-        });
+    @Override
+    public void update(@NotNull AnActionEvent e) {
+        Project project = e.getProject();
+        Presentation presentation = e.getPresentation();
+        boolean available = project != null && !project.isDisposed();
+        boolean processing = available && CommitMessageGenerationService.getInstance(project).isProcessing();
+        presentation.setEnabled(available);
+        presentation.setText(processing ? PROCESSING_TEXT : DEFAULT_TEXT);
+        presentation.setDescription(processing ? PROCESSING_TEXT : DEFAULT_TEXT);
+        presentation.setIcon(processing ? PROCESSING_ICON : DEFAULT_ICON);
     }
 
     @Override
-    public void update(@NotNull AnActionEvent e) {
-        // 在action执行前更新状态
-        Project project = e.getProject();
-        Presentation presentation = e.getPresentation();
-        presentation.setEnabled(project != null);
-        presentation.setText(isProcessing ? PROCESSING_TEXT : DEFAULT_TEXT);
-        presentation.setIcon(isProcessing ? PROCESSING_ICON : DEFAULT_ICON);
-    }
-
     public void actionPerformed(@NotNull AnActionEvent e) {
         Project project = e.getProject();
-        if (project == null) {
+        if (project == null || project.isDisposed()) {
+            return;
+        }
+        CommitMessageGenerationService generationService = CommitMessageGenerationService.getInstance(project);
+
+        // 同一工程正在生成时再次点击视为取消；状态按工程隔离，项目之间互不影响
+        if (generationService.isProcessing()) {
+            cancelActiveGeneration(generationService);
             return;
         }
 
-        // 如果正在处理中，则取消当前操作
-        if (isProcessing) {
-            ProgressIndicator indicator = currentIndicator.get();
-            if (indicator != null) {
-                indicator.cancel();
-                // 立即恢复按钮状态，并清空输出
-                restoreButtonState(e, true);
-            }
+        CommitMessage commitMessage = getCommitMessage(e);
+        if (commitMessage == null) {
+            IdeaDialogUtil.showWarning(project, "Commit message field is not available.", "AI Commit Message");
             return;
         }
 
-        // 设置按钮为处理中状态
-        setProcessingState(e, true);
-
+        CommitMessageGenerationService.Generation generation = null;
         try {
             String basePath = project.getBasePath();
             Path workingDir = basePath == null ? Paths.get(".") : Paths.get(basePath);
@@ -194,7 +132,6 @@ public class GenerateCommitMessageAction extends AnAction {
                     VcsDataKeys.COMMIT_WORKFLOW_HANDLER);
             if (commitWorkflowHandler == null) {
                 IdeaDialogUtil.handleNoChangesSelected(project);
-                restoreButtonState(e, false);
                 return;
             }
 
@@ -202,65 +139,62 @@ public class GenerateCommitMessageAction extends AnAction {
             List<GitRepository> repositories = gitRepositoryManager.getRepositories();
             if (repositories.isEmpty()) {
                 IdeaDialogUtil.showWarning(project, "No Git repository found.", "Git Repository Missing");
-                restoreButtonState(e, false);
                 return;
             }
             GitLocalBranch branch = repositories.get(0).getCurrentBranch();
             if (branch == null) {
                 IdeaDialogUtil.showWarning(project, "Current branch is null.", "Git Branch Error");
-                restoreButtonState(e, false);
                 return;
             }
-
-            CommitMessage commitMessage = getCommitMessage(e);
 
             List<Change> includedChanges = new ArrayList<>(commitWorkflowHandler.getUi().getIncludedChanges());
             List<FilePath> includedUnversionedFiles = new ArrayList<>(commitWorkflowHandler.getUi().getIncludedUnversionedFiles());
-
             if (includedChanges.isEmpty() && includedUnversionedFiles.isEmpty()) {
                 commitMessage.setCommitMessage(Constants.NO_FILE_SELECTED);
-                restoreButtonState(e, false);
                 return;
             }
 
-            commitMessage.setCommitMessage("");
-            currentCommitMessage.set(commitMessage);
             String branchName = branch.getName();
             if (branchName == null) {
                 branchName = "unknown";
             }
             final String finalBranchName = branchName;
-            commitMessage.setCommitMessage(branchName + ":" + Constants.GENERATING_COMMIT_MESSAGE);
+            final boolean singleLineOutput = PromptSettings.getInstance().isDefaultTemplate(workingDir);
+            final CommitMessage targetMessage = commitMessage;
+            final List<Change> changes = includedChanges;
+            final List<FilePath> unversionedFiles = includedUnversionedFiles;
 
-            boolean singleLineOutput = PromptSettings.getInstance().isDefaultTemplate(workingDir);
+            // 在 EDT 上先占住生成状态，避免连点启动两个任务
+            generation = generationService.start(targetMessage, actionButton(e));
+            targetMessage.setCommitMessage(finalBranchName + ":" + Constants.GENERATING_COMMIT_MESSAGE);
+            refreshButton(generation);
+
+            final CommitMessageGenerationService.Generation currentGeneration = generation;
             ProgressManager.getInstance().run(new Task.Backgroundable(project, Constants.TASK_TITLE, true) {
                 @Override
                 public void run(@NotNull ProgressIndicator indicator) {
-                    currentIndicator.set(indicator);
-
+                    currentGeneration.attachIndicator(indicator);
                     try {
-                        if (!commitMessageService.isDshAvailable()) {
-                            ApplicationManager.getApplication().invokeLater(() -> {
-                                IdeaDialogUtil.handleDshNotFound(project);
-                                restoreButtonState(e, false);
-                            });
+                        if (isCancelled(currentGeneration)) {
+                            finishGeneration(project, generationService, currentGeneration, null, null, null);
                             return;
                         }
 
-                        if (indicator.isCanceled()) {
-                            ApplicationManager.getApplication().invokeLater(() -> restoreButtonState(e, true));
+                        if (!commitMessageService.isDshAvailable()) {
+                            finishGeneration(project, generationService, currentGeneration,
+                                    null, "dsh Not Found", DshRuntime.notFoundMessage());
                             return;
                         }
 
                         // 新版 IDEA 禁止在 EDT 上读取 VCS 旧版本内容，diff 必须在后台线程计算
-                        String diff = GItCommitUtil.computeDiff(includedChanges, includedUnversionedFiles, project);
+                        String diff = GItCommitUtil.computeDiff(changes, unversionedFiles, project);
                         LOG.info("提交信息生成: 模板=" + (singleLineOutput ? "默认" : "自定义")
-                                + ", 变更=" + includedChanges.size()
-                                + ", 未跟踪=" + includedUnversionedFiles.size()
+                                + ", 变更=" + changes.size()
+                                + ", 未跟踪=" + unversionedFiles.size()
                                 + ", diff 长度=" + diff.length());
 
-                        if (indicator.isCanceled()) {
-                            ApplicationManager.getApplication().invokeLater(() -> restoreButtonState(e, true));
+                        if (isCancelled(currentGeneration)) {
+                            finishGeneration(project, generationService, currentGeneration, null, null, null);
                             return;
                         }
 
@@ -268,51 +202,98 @@ public class GenerateCommitMessageAction extends AnAction {
                         String generated = generateBlocking(commitMessageService, diff, indicator, singleLineOutput);
                         LOG.info("提交信息生成结果: " + preview(generated));
 
-                        if (indicator.isCanceled()) {
-                            ApplicationManager.getApplication().invokeLater(() -> restoreButtonState(e, true));
+                        if (isCancelled(currentGeneration)) {
+                            finishGeneration(project, generationService, currentGeneration, null, null, null);
                             return;
                         }
-
-                        ApplicationManager.getApplication().invokeLater(() -> {
-                            commitMessage.setCommitMessage(finalBranchName + ":" + buildFinalMessage(generated, singleLineOutput));
-                            restoreButtonState(e, false);
-                            // 强制更新UI
-                            SwingUtilities.invokeLater(() -> {
-                                if (e.getPresentation().getIcon() != DEFAULT_ICON) {
-                                    e.getPresentation().setIcon(DEFAULT_ICON);
-                                    updateButtonUI(e);
-                                }
-                            });
-                        });
+                        finishGeneration(project, generationService, currentGeneration,
+                                finalBranchName + ":" + buildFinalMessage(generated, singleLineOutput), null, null);
                     } catch (IllegalArgumentException ex) {
-                        ApplicationManager.getApplication().invokeLater(() -> {
-                            IdeaDialogUtil.showWarning(project, ex.getMessage() + "\n ----Please check your module config.",
-                                    "AI Commit Message Warning");
-                            restoreButtonState(e, true);
-                        });
+                        finishGeneration(project, generationService, currentGeneration,
+                                null, "AI Commit Message Warning",
+                                ex.getMessage() + "\n ----Please check your module config.");
                     } catch (Exception ex) {
-                        boolean cancelled = indicator.isCanceled();
-                        ApplicationManager.getApplication().invokeLater(() -> {
-                            if (!cancelled) {
-                                IdeaDialogUtil.showError(project,
-                                        "Error generating commit message: " + ex.getMessage(), "Error");
-                            }
-                            restoreButtonState(e, true);
-                            // 强制更新UI
-                            SwingUtilities.invokeLater(() -> {
-                                if (e.getPresentation().getIcon() != DEFAULT_ICON) {
-                                    e.getPresentation().setIcon(DEFAULT_ICON);
-                                    updateButtonUI(e);
-                                }
-                            });
-                        });
+                        boolean cancelled = indicator.isCanceled() || currentGeneration.isCancelled();
+                        finishGeneration(project, generationService, currentGeneration,
+                                null,
+                                cancelled ? null : "Error",
+                                cancelled ? null : "Error generating commit message: " + ex.getMessage());
                     }
                 }
             });
         } catch (Exception ex) {
-            restoreButtonState(e, false);
+            if (generation != null && generationService.finish(generation)) {
+                restorePreviousMessage(generation);
+                refreshButton(generation);
+            }
             IdeaDialogUtil.showError(project, "Error: " + ex.getMessage(), "Error");
         }
+    }
+
+    private static boolean isCancelled(CommitMessageGenerationService.Generation generation) {
+        if (generation.isCancelled()) {
+            return true;
+        }
+        ProgressIndicator indicator = generation.getIndicator();
+        return indicator != null && indicator.isCanceled();
+    }
+
+    /**
+     * 后台任务收尾统一回到 EDT：先抢占完成标记，只有仍是当前任务才允许写回结果或恢复草稿；
+     * 已被取消、被新任务取代或工程已释放的旧任务直接丢弃。
+     */
+    private void finishGeneration(Project project, CommitMessageGenerationService service,
+                                  CommitMessageGenerationService.Generation generation,
+                                  String newMessage, String errorTitle, String errorMessage) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            if (project.isDisposed() || !service.finish(generation)) {
+                return;
+            }
+            boolean cancelled = isCancelled(generation);
+            if (cancelled || newMessage == null) {
+                restorePreviousMessage(generation);
+            } else {
+                generation.getCommitMessage().setCommitMessage(newMessage);
+            }
+            refreshButton(generation);
+            if (!cancelled && newMessage == null && errorTitle != null) {
+                IdeaDialogUtil.showWarning(project, errorMessage, errorTitle);
+            }
+        });
+    }
+
+    private void cancelActiveGeneration(CommitMessageGenerationService service) {
+        CommitMessageGenerationService.Generation generation = service.takeForCancel();
+        if (generation == null) {
+            return;
+        }
+        generation.cancel();
+        restorePreviousMessage(generation);
+        refreshButton(generation);
+    }
+
+    private void restorePreviousMessage(CommitMessageGenerationService.Generation generation) {
+        generation.getCommitMessage().setCommitMessage(generation.getPreviousMessage());
+    }
+
+    /**
+     * 让按钮按新的工程状态重新执行一次 update；按钮已被收起时跳过，等平台下次刷新
+     */
+    private static void refreshButton(CommitMessageGenerationService.Generation generation) {
+        ActionButton button = generation.getButton();
+        if (button == null || !button.isDisplayable()) {
+            return;
+        }
+        button.update();
+        button.repaint();
+    }
+
+    private static ActionButton actionButton(AnActionEvent e) {
+        InputEvent inputEvent = e.getInputEvent();
+        if (inputEvent != null && inputEvent.getSource() instanceof ActionButton) {
+            return (ActionButton) inputEvent.getSource();
+        }
+        return null;
     }
 
     /**

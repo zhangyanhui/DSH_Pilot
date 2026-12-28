@@ -23,9 +23,12 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 兼容旧版 JCEF（Chromium &lt; 94）：dsh Web 前端使用了 class static block、
@@ -38,6 +41,15 @@ final class JcefLegacyCompat {
 
     private static final Logger LOGGER = Logger.getInstance(JcefLegacyCompat.class);
     private static final int MIN_CHROME_WITH_STATIC_BLOCK = 94;
+    private static final int MAX_SCRIPT_BYTES = 32 * 1024 * 1024;
+    private static final long MAX_CACHE_BYTES = 32L * 1024 * 1024;
+    private static final int MAX_CACHE_ENTRIES = 64;
+    /** 资源拦截的下载不再占用 CEF 的 IO 线程，固定少量线程防止请求堆积占满内存 */
+    private static final ExecutorService FETCH_EXECUTOR = Executors.newFixedThreadPool(4, runnable -> {
+        Thread thread = new Thread(runnable, "dsh-jcef-compat-fetch");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     // dsh PDF 预览 chunk 中的 linkify 正则在 Chromium 112+ 才支持 v flag，
     // 替换为语义等价的 u 模式写法，避免 Chromium 89 整段脚本解析失败。
@@ -61,7 +73,7 @@ final class JcefLegacyCompat {
                 LOGGER.warn("未找到旧版 JCEF polyfill 资源 legacy-polyfill.js");
                 return "";
             }
-            return new String(readAll(in), StandardCharsets.UTF_8) + "\n";
+            return new String(readAll(in, 4 * 1024 * 1024), StandardCharsets.UTF_8) + "\n";
         } catch (IOException e) {
             LOGGER.warn("加载旧版 JCEF polyfill 失败: " + e.getMessage());
             return "";
@@ -78,7 +90,11 @@ final class JcefLegacyCompat {
 
     static String chromiumVersionText() {
         try {
-            return CefApp.getInstance().getVersion().getChromeVersion();
+            String text = CefApp.getInstance().getVersion().getChromeVersion();
+            if (text == null || text.isBlank() || text.startsWith("0.0.0")) {
+                return "未知（JCEF 未初始化，IDE 基线 " + ideBaseline() + "）";
+            }
+            return text;
         } catch (Throwable t) {
             return "未知";
         }
@@ -86,7 +102,23 @@ final class JcefLegacyCompat {
 
     static boolean needsLegacySupport() {
         int major = chromiumMajorVersion();
-        return major < 0 || major < MIN_CHROME_WITH_STATIC_BLOCK;
+        if (major > 0) {
+            return major < MIN_CHROME_WITH_STATIC_BLOCK;
+        }
+        // JCEF 还没初始化时版本号是 0.0.0.0，读不到真实版本：
+        // 2022.2 起 IDE 自带 Chromium 100+，按 IDE 基线兜底，避免在新 IDE 上误启用旧内核改写
+        return ideBaseline() < 222;
+    }
+
+    /**
+     * IDE 基线版本（如 2021.3 为 213），取不到时返回较大值，按“新 IDE”处理
+     */
+    private static int ideBaseline() {
+        try {
+            return com.intellij.openapi.application.ApplicationInfo.getInstance().getBuild().getBaselineVersion();
+        } catch (Throwable t) {
+            return Integer.MAX_VALUE;
+        }
     }
 
     static byte[] transformJs(byte[] source) {
@@ -101,14 +133,20 @@ final class JcefLegacyCompat {
         return transformed.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static byte[] readAll(InputStream input) throws IOException {
+    private static byte[] readAll(InputStream input, int maxBytes) throws IOException {
         try (InputStream in = input; ByteArrayOutputStream out = new ByteArrayOutputStream(64 * 1024)) {
             byte[] buffer = new byte[8192];
+            int total = 0;
             int read;
             while ((read = in.read(buffer)) >= 0) {
-                if (read > 0) {
-                    out.write(buffer, 0, read);
+                if (read == 0) {
+                    continue;
                 }
+                total += read;
+                if (total > maxBytes) {
+                    throw new IOException("内容超过大小上限（" + maxBytes + " 字节）");
+                }
+                out.write(buffer, 0, read);
             }
             return out.toByteArray();
         }
@@ -549,11 +587,15 @@ final class JcefLegacyCompat {
 
     static final class LegacyRequestHandler extends CefRequestHandlerAdapter {
 
-        private final Map<String, byte[]> cache = new ConcurrentHashMap<>();
+        private final Object cacheLock = new Object();
+        /** 访问顺序的 LRU 缓存，按条目数与总字节数双重淘汰，避免长期使用后内存无限增长 */
+        private final LinkedHashMap<String, byte[]> cache = new LinkedHashMap<>(16, 0.75f, true);
+        private long cacheBytes;
         private volatile String origin;
+        private volatile long epoch;
 
         void setServerUrl(String url) {
-            cache.clear();
+            invalidateCache();
             if (url == null || url.isEmpty()) {
                 origin = null;
                 return;
@@ -569,8 +611,42 @@ final class JcefLegacyCompat {
         }
 
         void clear() {
-            cache.clear();
+            invalidateCache();
             origin = null;
+        }
+
+        private void invalidateCache() {
+            synchronized (cacheLock) {
+                // 换服务器/清空后，还在下载中的旧请求据此放弃回写与继续
+                epoch++;
+                cache.clear();
+                cacheBytes = 0;
+            }
+        }
+
+        private byte[] cacheGet(String url) {
+            synchronized (cacheLock) {
+                return cache.get(url);
+            }
+        }
+
+        private void cachePut(String url, byte[] data) {
+            if (data == null || data.length > MAX_CACHE_BYTES) {
+                return;
+            }
+            synchronized (cacheLock) {
+                byte[] previous = cache.put(url, data);
+                if (previous != null) {
+                    cacheBytes -= previous.length;
+                }
+                cacheBytes += data.length;
+                Iterator<Map.Entry<String, byte[]>> iterator = cache.entrySet().iterator();
+                while ((cache.size() > MAX_CACHE_ENTRIES || cacheBytes > MAX_CACHE_BYTES) && iterator.hasNext()) {
+                    Map.Entry<String, byte[]> eldest = iterator.next();
+                    cacheBytes -= eldest.getValue().length;
+                    iterator.remove();
+                }
+            }
         }
 
         @Override
@@ -596,17 +672,18 @@ final class JcefLegacyCompat {
                     if (req == null) {
                         return null;
                     }
-                    byte[] data;
+                    String url;
+                    String cookie;
                     try {
-                        data = loadTransformed(req);
-                    } catch (Exception e) {
-                        LOGGER.info("旧版 JCEF 兼容改写失败，回退原始脚本: " + e.getMessage());
+                        url = req.getURL();
+                        cookie = req.getHeaderByName("Cookie");
+                    } catch (RuntimeException e) {
                         return null;
                     }
-                    if (data == null) {
+                    if (url == null || url.isEmpty()) {
                         return null;
                     }
-                    return new BytesResourceHandler(data);
+                    return new AsyncBytesResourceHandler(LegacyRequestHandler.this, url, cookie, epoch);
                 }
             };
         }
@@ -640,30 +717,42 @@ final class JcefLegacyCompat {
             return false;
         }
 
-        private byte[] loadTransformed(CefRequest request) throws IOException {
-            String url = request.getURL();
-            byte[] cached = cache.get(url);
+        private byte[] loadTransformed(String url, String cookie, long expectedEpoch) throws IOException {
+            byte[] cached = cacheGet(url);
             if (cached != null) {
                 return cached;
             }
             HttpURLConnection connection = null;
             try {
                 URL target = URI.create(url).toURL();
+                String protocol = target.getProtocol();
+                if (!"http".equalsIgnoreCase(protocol) && !"https".equalsIgnoreCase(protocol)) {
+                    return null;
+                }
                 connection = (HttpURLConnection) target.openConnection();
                 connection.setConnectTimeout(3000);
                 connection.setReadTimeout(8000);
                 connection.setUseCaches(false);
                 connection.setRequestProperty("Accept-Encoding", "identity");
-                String cookie = request.getHeaderByName("Cookie");
                 if (cookie != null && !cookie.isEmpty()) {
                     connection.setRequestProperty("Cookie", cookie);
                 }
                 if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) {
                     return null;
                 }
-                byte[] raw = readAll(connection.getInputStream());
-                byte[] transformed = transformJs(raw);
-                cache.put(url, transformed);
+                byte[] raw = readAll(connection.getInputStream(), MAX_SCRIPT_BYTES);
+                byte[] transformed;
+                try {
+                    transformed = transformJs(raw);
+                } catch (RuntimeException e) {
+                    LOGGER.info("改写脚本失败，使用原始脚本: " + e.getMessage());
+                    transformed = raw;
+                }
+                if (epoch != expectedEpoch) {
+                    // 下载期间服务器已切换或缓存已清空，结果不再写入缓存
+                    return null;
+                }
+                cachePut(url, transformed);
                 return transformed;
             } finally {
                 if (connection != null) {
@@ -673,42 +762,120 @@ final class JcefLegacyCompat {
         }
     }
 
-    private static final class BytesResourceHandler extends CefResourceHandlerAdapter {
+    /**
+     * 异步资源处理器：下载与改写放到后台线程，processRequest 立即返回 true，
+     * 完成后通过 CefCallback 继续；既不阻塞 CEF 的 IO 线程，也能感知请求取消与服务器切换
+     */
+    private static final class AsyncBytesResourceHandler extends CefResourceHandlerAdapter {
 
-        private final byte[] content;
+        private final LegacyRequestHandler owner;
+        private final String url;
+        private final String cookie;
+        private final long epoch;
+        private volatile byte[] content;
+        private volatile boolean failed;
+        private volatile boolean cancelled;
         private int offset;
 
-        BytesResourceHandler(byte[] content) {
-            this.content = content;
+        AsyncBytesResourceHandler(LegacyRequestHandler owner, String url, String cookie, long epoch) {
+            this.owner = owner;
+            this.url = url;
+            this.cookie = cookie;
+            this.epoch = epoch;
         }
 
         @Override
         public boolean processRequest(CefRequest request, CefCallback callback) {
-            callback.Continue();
+            try {
+                FETCH_EXECUTOR.execute(() -> fetch(callback));
+            } catch (RuntimeException e) {
+                failed = true;
+                continueQuietly(callback);
+            }
             return true;
+        }
+
+        private void fetch(CefCallback callback) {
+            if (cancelled || owner.epoch != epoch) {
+                cancelQuietly(callback);
+                return;
+            }
+            try {
+                byte[] data = owner.loadTransformed(url, cookie, epoch);
+                if (cancelled || owner.epoch != epoch) {
+                    cancelQuietly(callback);
+                    return;
+                }
+                if (data == null) {
+                    failed = true;
+                } else {
+                    content = data;
+                }
+                continueQuietly(callback);
+            } catch (Exception e) {
+                if (cancelled || owner.epoch != epoch) {
+                    cancelQuietly(callback);
+                    return;
+                }
+                LOGGER.info("旧版 JCEF 兼容改写失败: " + e.getMessage());
+                failed = true;
+                continueQuietly(callback);
+            }
+        }
+
+        private static void continueQuietly(CefCallback callback) {
+            try {
+                callback.Continue();
+            } catch (Throwable ignored) {
+                // 请求已取消时忽略
+            }
+        }
+
+        private static void cancelQuietly(CefCallback callback) {
+            try {
+                callback.cancel();
+            } catch (Throwable ignored) {
+                // 请求已取消时忽略
+            }
         }
 
         @Override
         public void getResponseHeaders(CefResponse response, IntRef responseLength, StringRef redirectUrl) {
+            byte[] current = content;
+            if (failed || current == null) {
+                response.setMimeType("application/javascript");
+                response.setStatus(404);
+                response.setStatusText("Not Found");
+                response.setHeaderByName("Content-Type", "application/javascript; charset=utf-8", true);
+                response.setHeaderByName("Cache-Control", "no-store", true);
+                responseLength.set(0);
+                return;
+            }
             response.setMimeType("application/javascript");
             response.setStatus(200);
             response.setStatusText("OK");
             response.setHeaderByName("Content-Type", "application/javascript; charset=utf-8", true);
             response.setHeaderByName("Cache-Control", "no-store", true);
-            responseLength.set(content.length);
+            responseLength.set(current.length);
         }
 
         @Override
         public boolean readResponse(byte[] dataOut, int bytesToRead, IntRef bytesRead, CefCallback callback) {
-            if (offset >= content.length) {
+            byte[] current = content;
+            if (current == null || offset >= current.length) {
                 bytesRead.set(0);
                 return false;
             }
-            int length = Math.min(bytesToRead, content.length - offset);
-            System.arraycopy(content, offset, dataOut, 0, length);
+            int length = Math.min(bytesToRead, current.length - offset);
+            System.arraycopy(current, offset, dataOut, 0, length);
             offset += length;
             bytesRead.set(length);
             return true;
+        }
+
+        @Override
+        public void cancel() {
+            cancelled = true;
         }
     }
 }
