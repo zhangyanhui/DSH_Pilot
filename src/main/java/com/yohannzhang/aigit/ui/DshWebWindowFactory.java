@@ -48,6 +48,9 @@ public class DshWebWindowFactory implements ToolWindowFactory {
 
     private static final Logger LOGGER = Logger.getInstance(DshWebWindowFactory.class);
 
+    /** 与 plugin.xml 中 toolWindow 的 id 保持一致，供启动预热时提前创建内容 */
+    public static final String TOOL_WINDOW_ID = "DSHWebChat";
+
     @Override
     public void createToolWindowContent(@NotNull Project project, @NotNull ToolWindow toolWindow) {
         if (toolWindow.getContentManager().getContentCount() > 0) {
@@ -269,10 +272,27 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                 displayHandler = display;
                 created.getJBCefClient().addDisplayHandler(display, created.getCefBrowser());
 
-                // 2021.3 的 JCEF 是 Chromium 89，无法解析 dsh 前端的新语法，
-                // 通过资源拦截把脚本改写成旧内核可执行的形式，避免白屏
+                // IDE 整体主题切换后，把新配色重新同步给 dsh 页面
+                // 通过消息总线订阅，避免依赖某些 IDE 版本才有的 addLafManagerListener 重载；
+                // 订阅失败只影响主题跟随，不能让浏览器初始化被判为失败
+                try {
+                    ApplicationManager.getApplication().getMessageBus().connect(this)
+                            .subscribe(LafManagerListener.TOPIC, source ->
+                                    ApplicationManager.getApplication().invokeLater(() -> {
+                                        if (!disposed) {
+                                            applyTheme();
+                                        }
+                                    }));
+                } catch (RuntimeException | LinkageError e) {
+                    LOGGER.info("订阅 IDE 主题切换事件失败，主题仅在加载时同步: " + e.getMessage());
+                }
+
+                // 只有旧内核（Chromium < 94）才装资源拦截：需要改写脚本语法并给主文档补
+                // Iterator 等新 API。新版 JCEF 完全不做拦截，主文档交给浏览器自己加载，
+                // 否则 dsh 前端的 WebSocket 会一直卡在“重新连接中”。
                 if (JcefLegacyCompat.needsLegacySupport()) {
-                    JcefLegacyCompat.LegacyRequestHandler compat = new JcefLegacyCompat.LegacyRequestHandler();
+                    JcefLegacyCompat.LegacyRequestHandler compat =
+                            new JcefLegacyCompat.LegacyRequestHandler(true);
                     compatHandler = compat;
                     requestHandler = compat;
                     created.getJBCefClient().addRequestHandler(compat, created.getCefBrowser());
@@ -298,7 +318,8 @@ public class DshWebWindowFactory implements ToolWindowFactory {
 
         private void injectAutoSelect() {
             JBCefBrowser current = browser;
-            String script = PREVIEW_FLASH_MASK_SCRIPT + autoSelectScript();
+            String script = themeScript(!JBColor.isBright()) + PREVIEW_FLASH_MASK_SCRIPT
+                    + V4_FORMAT_HINT_SCRIPT + autoSelectScript();
             if (current == null || current.getCefBrowser() == null || script.isEmpty()) {
                 return;
             }
@@ -308,6 +329,74 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                 LOGGER.info("注入自动选工作区脚本失败: " + e.getMessage());
             }
         }
+
+        /**
+         * IDE 主题切换后重新同步配色
+         */
+        private void applyTheme() {
+            JBCefBrowser current = browser;
+            if (current == null || current.getCefBrowser() == null) {
+                return;
+            }
+            try {
+                current.getCefBrowser().executeJavaScript(themeScript(!JBColor.isBright()), "about:blank", 0);
+            } catch (Exception e) {
+                LOGGER.info("同步 dsh 主题失败: " + e.getMessage());
+            }
+        }
+
+        /**
+         * 让 dsh Web 的深浅色跟随 IDE：dsh 用 body[data-ds-dark-theme] 选择调色板，
+         * 这里改写该属性与根节点 color-scheme，并在前端重渲染后自动恢复。
+         */
+        private static String themeScript(boolean dark) {
+            return "(function(){"
+                    + "var dark=" + dark + ";"
+                    + "var html=document.documentElement;"
+                    + "function apply(){try{"
+                    + "var want=dark?'dark':'light';"
+                    + "if(html.style.colorScheme!==want)html.style.colorScheme=want;"
+                    + "var b=document.body;if(!b)return;"
+                    + "var has=b.hasAttribute('data-ds-dark-theme');"
+                    + "if(dark&&!has)b.setAttribute('data-ds-dark-theme','');"
+                    + "else if(!dark&&has)b.removeAttribute('data-ds-dark-theme');"
+                    + "}catch(e){}}"
+                    + "apply();"
+                    + "if(window.__dshThemeObserver)window.__dshThemeObserver.disconnect();"
+                    + "var obs=new MutationObserver(function(){apply();});"
+                    + "obs.observe(html,{attributes:true,attributeFilter:['style']});"
+                    + "if(document.body)obs.observe(document.body,{attributes:true,attributeFilter:['data-ds-dark-theme']});"
+                    + "window.__dshThemeObserver=obs;"
+                    + "})();";
+        }
+
+        /**
+         * 旧会话的消息格式与当前 dsh 的 v4 校验不兼容时会报
+         * “format v4 message requires a producer-owned source kind”，
+         * 该会话已无法继续追加内容。这里检测到该错误就在页面底部提示新建会话，
+         * 不改变 dsh 自身行为，用户可关闭提示。
+         */
+        private static final String V4_FORMAT_HINT_SCRIPT = "(function(){"
+                + "if(window.__dshV4Hint)return;window.__dshV4Hint=true;"
+                + "var KEY='producer-owned source kind';"
+                + "function show(){"
+                + "if(window.__dshV4Dismissed)return;"
+                + "if(document.querySelector('[data-dsh-v4-hint]'))return;"
+                + "var body=document.body;if(!body)return;"
+                + "if((body.innerText||'').indexOf(KEY)<0)return;"
+                + "var bar=document.createElement('div');"
+                + "bar.setAttribute('data-dsh-v4-hint','');"
+                + "bar.style.cssText='position:fixed;left:50%;transform:translateX(-50%);bottom:96px;"
+                + "z-index:2147483000;max-width:520px;padding:10px 14px;border-radius:8px;"
+                + "font:13px/1.6 -apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;"
+                + "background:rgba(255,193,7,.16);border:1px solid rgba(255,193,7,.55);"
+                + "box-shadow:0 4px 16px rgba(0,0,0,.12)';"
+                + "bar.innerHTML='该会话的消息格式与当前 dsh 不兼容，已无法继续追加内容。请新建会话后重试。"
+                + "<span style=\"margin-left:12px;cursor:pointer;text-decoration:underline\" data-dsh-v4-close>知道了</span>';"
+                + "bar.querySelector('[data-dsh-v4-close]').onclick=function(){"
+                + "window.__dshV4Dismissed=true;bar.remove();};"
+                + "body.appendChild(bar);}"
+                + "setInterval(show,1500);})();";
 
         /**
          * 切工程后 dsh 前端恢复预览面板时，文件内容还没到，会先渲染
@@ -753,10 +842,12 @@ public class DshWebWindowFactory implements ToolWindowFactory {
                 // 获取 IDE 版本失败不影响诊断
             }
             sb.append("JCEF Chromium: ").append(JcefLegacyCompat.chromiumVersionText()).append('\n');
-            sb.append("前端兼容模式: ").append(compatHandler != null ? "已启用" : "未启用").append('\n');
+            sb.append("前端兼容模式: ").append(JcefLegacyCompat.needsLegacySupport() ? "已启用" : "未启用").append('\n');
             sb.append("dsh 路径: ")
                     .append(executable == null || executable.isBlank() ? "未找到" : executable).append('\n');
             sb.append("用户目录: ").append(System.getProperty("user.home", "")).append('\n');
+            Path dataHome = DshWebServer.lastHome();
+            sb.append("dsh 数据目录: ").append(dataHome == null ? "(未启动)" : dataHome).append('\n');
             appendEnv(sb, "PATH");
             appendEnv(sb, "DSH_PATH");
             appendEnv(sb, "DSH_HOME");

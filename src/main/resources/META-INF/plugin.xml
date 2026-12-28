@@ -5,10 +5,11 @@
     <name>DSH Pilot</name>
 
     <vendor email="yohannzhang@qq.com">yohannzhang</vendor>
-    <version>2.5.4</version>
+    <version>2.7.0</version>
 
     <description>
         <![CDATA[
+        DSH Pilot — a JetBrains IDE extension for dsh (DeepSeek Harness): AI commit messages and the dsh Web agent UI inside IntelliJ IDEA / PyCharm. 模型、接口地址与密钥全部复用本机 dsh 配置，插件不保存密钥。
         <h3>DSH Pilot — JetBrains IDE 的 dsh 扩展</h3>
         <p>把 <b>dsh（DeepSeek Harness）</b>接入 IntelliJ IDEA、PyCharm 等 JetBrains IDE，模型、接口地址与密钥沿用本机 dsh 配置，插件不保存密钥。</p>
         <ul>

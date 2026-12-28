@@ -27,6 +27,7 @@ public class PromptConfigurable implements Configurable {
     private JTextArea promptArea;
     private JComboBox<String> languageCombo;
     private JCheckBox projectFileCheck;
+    private JCheckBox preloadCheck;
     private JTextField dshPathField;
     private JButton detectButton;
     private JBLabel detectStatus;
@@ -51,6 +52,9 @@ public class PromptConfigurable implements Configurable {
 
         projectFileCheck = new JCheckBox("优先使用工程根目录的 " + Constants.PROJECT_PROMPT_FILE_NAME);
         projectFileCheck.setSelected(settings.isUseProjectFile());
+
+        preloadCheck = new JCheckBox("后台预加载 dsh 窗口（点开秒开；关闭则改为点开时才加载）");
+        preloadCheck.setSelected(settings.isPreloadWindow());
 
         JButton resetButton = new JButton("恢复默认提示词");
         resetButton.addActionListener(e -> promptArea.setText(PromptSettings.DEFAULT_TEMPLATE));
@@ -86,6 +90,7 @@ public class PromptConfigurable implements Configurable {
                 .addComponent(resetButton)
                 .addSeparator(12)
                 .addLabeledComponent(new JBLabel("dsh 路径:"), dshPathPanel, true)
+                .addComponent(preloadCheck)
                 .addComponent(new JBLabel("<html>留空则自动探测；Windows 可填写 <b>dsh.cmd</b> 的完整路径，"
                         + "也可使用环境变量 <b>DSH_PATH</b>。</html>"))
                 .addComponent(detectStatus)
@@ -150,6 +155,7 @@ public class PromptConfigurable implements Configurable {
         return !promptArea.getText().equals(settings.getPromptTemplate())
                 || !String.valueOf(languageCombo.getSelectedItem()).equals(settings.getLanguage())
                 || projectFileCheck.isSelected() != settings.isUseProjectFile()
+                || preloadCheck.isSelected() != settings.isPreloadWindow()
                 || !dshPathField.getText().trim().equals(settings.getDshPath());
     }
 
@@ -161,6 +167,7 @@ public class PromptConfigurable implements Configurable {
         settings.setPromptTemplate(promptArea.getText());
         settings.setLanguage(String.valueOf(languageCombo.getSelectedItem()));
         settings.setUseProjectFile(projectFileCheck.isSelected());
+        settings.setPreloadWindow(preloadCheck.isSelected());
         settings.setDshPath(dshPathField.getText());
         DshRuntime.resetCache();
     }
@@ -173,6 +180,7 @@ public class PromptConfigurable implements Configurable {
         promptArea.setText(settings.getPromptTemplate());
         languageCombo.setSelectedItem(settings.getLanguage());
         projectFileCheck.setSelected(settings.isUseProjectFile());
+        preloadCheck.setSelected(settings.isPreloadWindow());
         dshPathField.setText(settings.getDshPath());
         detectStatus.setText(" ");
     }

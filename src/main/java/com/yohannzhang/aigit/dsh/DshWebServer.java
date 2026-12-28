@@ -36,12 +36,14 @@ public final class DshWebServer implements AutoCloseable {
 
     private static final Logger LOG = Logger.getInstance(DshWebServer.class);
     /** 整个启动流程（含不同参数重试）的总超时，避免异常时长时间卡在启动中 */
-    private static final long START_TIMEOUT_SECONDS = 90L;
+    private static final long START_TIMEOUT_SECONDS = 60L;
     /** dsh web 启动完成后会在 stdout 打印这一行前缀 */
     private static final String URL_PREFIX = "dsh web:";
     /** 记录所有存活进程（包括正在启动中的），IDE 退出时统一并行收尾 */
     private static final Set<Process> LIVE_PROCESSES = ConcurrentHashMap.newKeySet();
     private static final Object WORKSPACE_LOCK = new Object();
+    /** 最近一次启动实际使用的 DSH_HOME */
+    private static volatile Path lastHome;
 
     private final Process process;
     private final String url;
@@ -106,6 +108,13 @@ public final class DshWebServer implements AutoCloseable {
         throw last == null ? new IOException("dsh web 启动失败") : last;
     }
 
+    /**
+     * 最近一次启动实际使用的 dsh 数据目录，供诊断信息展示
+     */
+    public static Path lastHome() {
+        return lastHome;
+    }
+
     private static long remainingMillis(long deadlineNanos) {
         return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
     }
@@ -115,6 +124,8 @@ public final class DshWebServer implements AutoCloseable {
         ProcessBuilder builder = new ProcessBuilder(argv);
         builder.directory(workingDir.toFile());
         DshRuntime.prepareEnvironment(builder, dshExecutable);
+        // 直接复用用户自己的 dsh 数据目录，多工程共用一个进程，启动最快
+        lastHome = userDshHome();
 
         long startedAt = System.currentTimeMillis();
         Process process = builder.start();
@@ -215,6 +226,7 @@ public final class DshWebServer implements AutoCloseable {
             LOG.warn(detail);
             throw new IOException(detail);
         }
+        LOG.info("dsh web 就绪，用时 " + (System.currentTimeMillis() - startedAt) + "ms: " + resolved);
         return new DshWebServer(process, resolved);
     }
 
@@ -263,6 +275,10 @@ public final class DshWebServer implements AutoCloseable {
         }
         if (!error.isEmpty()) {
             sb.append("\nstderr: ").append(tail(sanitizeToken(error), 800));
+            if (error.contains("Unexpected reserved word") || error.contains("SyntaxError")) {
+                sb.append("\n提示：dsh 需要 Node.js 24.22.3+（或 26.13.1+），当前 node 版本过低，")
+                        .append("请升级 Node.js 或在 Settings > Tools > DSH Pilot 里指定可用的 dsh 路径。");
+            }
         }
         String output;
         synchronized (out) {
@@ -278,10 +294,13 @@ public final class DshWebServer implements AutoCloseable {
         return text.length() <= limit ? text : text.substring(text.length() - limit);
     }
 
+    /** 已经写入过工作区的工程目录，避免重复读写 workspace.json */
+    private static final Set<Path> SEEDED_PROJECTS = ConcurrentHashMap.newKeySet();
+
     /**
      * dsh 的配置目录：优先 DSH_HOME，其次 ~/.dsh（与用户命令行里的 dsh 共用同一份配置）
      */
-    private static Path dshHome() {
+    private static Path userDshHome() {
         String fromShell = DshRuntime.loginShellEnv().get("DSH_HOME");
         if (fromShell != null && !fromShell.isBlank()) {
             return Paths.get(fromShell.trim());
@@ -309,13 +328,18 @@ public final class DshWebServer implements AutoCloseable {
         if (projectRoot == null || projectRoot.toString().isBlank()) {
             return;
         }
+        Path normalized = projectRoot.toAbsolutePath().normalize();
+        if (SEEDED_PROJECTS.contains(normalized)) {
+            return;
+        }
         synchronized (WORKSPACE_LOCK) {
             seedWorkspaceLocked(projectRoot);
+            SEEDED_PROJECTS.add(normalized);
         }
     }
 
     private static void seedWorkspaceLocked(Path projectRoot) {
-        Path file = dshHome().resolve("storages").resolve("workspace.json");
+        Path file = userDshHome().resolve("storages").resolve("workspace.json");
         try {
             String target = projectRoot.toAbsolutePath().normalize().toString();
             JsonObject root = readWorkspaceStore(file);

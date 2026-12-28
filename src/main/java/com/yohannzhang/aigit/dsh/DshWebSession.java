@@ -78,6 +78,19 @@ public final class DshWebSession {
      */
     public static DshWebServer acquire(Path dir) throws IOException {
         Path key = normalize(dir);
+        // 所有工程共用一个 dsh web 实例：切工程只切工作区，不重启进程
+        synchronized (LOCK) {
+            Entry alive = anyAliveLocked();
+            if (alive != null) {
+                cancelIdleLocked(alive);
+                if (!key.equals(alive.key)) {
+                    // 新工程先登记到工作区列表，前端脚本才能切过去
+                    DshWebServer.prepareWorkspace(dir);
+                    LOG.info("复用 dsh web 实例，工作区切换到: " + dir);
+                }
+                return alive.server;
+            }
+        }
         while (true) {
             Entry entry;
             CompletableFuture<DshWebServer> pending = null;
@@ -215,9 +228,13 @@ public final class DshWebSession {
         synchronized (LOCK) {
             Entry entry = SESSIONS.get(key);
             if (entry == null || entry.server != expected) {
+                // 共享实例可能登记在别的工程名下，按进程实例找回
+                entry = entryByServerLocked(expected);
+            }
+            if (entry == null) {
                 return;
             }
-            scheduleIdleLocked(key, entry);
+            scheduleIdleLocked(entry.key, entry);
         }
     }
 
@@ -226,22 +243,46 @@ public final class DshWebSession {
      */
     public static void invalidate(Path dir) {
         Path key = normalize(dir);
-        Entry entry;
-        DshWebServer server;
+        List<Entry> victims = new ArrayList<>();
         synchronized (LOCK) {
-            entry = SESSIONS.remove(key);
-            if (entry == null) {
-                return;
+            Entry entry = SESSIONS.remove(key);
+            if (entry != null) {
+                victims.add(entry);
+            } else {
+                // 共享实例可能登记在别的工程名下，全部回收后重新启动
+                victims.addAll(SESSIONS.values());
+                SESSIONS.clear();
             }
-            cancelIdleLocked(entry);
-            entry.discarded = true;
-            entry.starting = false;
-            server = entry.server;
+            for (Entry victim : victims) {
+                cancelIdleLocked(victim);
+                victim.discarded = true;
+                victim.starting = false;
+            }
         }
-        entry.future.completeExceptionally(new IOException("dsh web 启动已取消"));
-        if (server != null) {
-            closeAsync(server);
+        for (Entry victim : victims) {
+            victim.future.completeExceptionally(new IOException("dsh web 启动已取消"));
+            if (victim.server != null) {
+                closeAsync(victim.server);
+            }
         }
+    }
+
+    private static Entry anyAliveLocked() {
+        for (Entry entry : SESSIONS.values()) {
+            if (entry.server != null && entry.server.isAlive()) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    private static Entry entryByServerLocked(DshWebServer server) {
+        for (Entry entry : SESSIONS.values()) {
+            if (entry.server == server) {
+                return entry;
+            }
+        }
+        return null;
     }
 
     private static void scheduleIdleLocked(Path key, Entry entry) {

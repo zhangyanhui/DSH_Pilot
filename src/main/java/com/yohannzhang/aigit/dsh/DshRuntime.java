@@ -121,6 +121,7 @@ public final class DshRuntime {
         synchronized (ENV_LOCK) {
             cachedShellEnv = null;
         }
+        cachedNode = null;
     }
 
     private static String configuredDshPath() {
@@ -552,6 +553,123 @@ public final class DshRuntime {
         return argv;
     }
 
+    private static volatile String cachedNode;
+    /** dsh 要求的最低 node 主版本（0.4 起为 24，这里放宽到 20 以兼容更早的 dsh） */
+    private static final int NODE_MIN_MAJOR = 20;
+
+    /**
+     * 选择可用的 node：在候选目录里取版本最高的一个。
+     * dsh 0.4 需要 node 24+，而 PATH 里常常同时存在旧版 node，
+     * 直接取第一个会让 dsh 因语法不支持而直接退出（Unexpected reserved word）。
+     */
+    /**
+     * 优先用 dsh 同目录下配套的 node：正常安装都能直接命中，
+     * 省掉遍历 PATH、逐个执行 node --version 的开销（这一步在首次启动时最费时）
+     */
+    public static String siblingNode(String dshExecutable) {
+        String siblingDir = siblingNodeDir(dshExecutable);
+        if (siblingDir == null) {
+            return null;
+        }
+        for (String name : WINDOWS ? List.of("node.exe") : List.of("node")) {
+            try {
+                Path candidate = Paths.get(siblingDir, name);
+                if (Files.isExecutable(candidate) && nodeMajor(candidate.toString()) >= NODE_MIN_MAJOR) {
+                    cachedNode = candidate.toString();
+                    return cachedNode;
+                }
+            } catch (InvalidPathException ignored) {
+                // 目录名非法时跳过
+            }
+        }
+        return null;
+    }
+
+    public static String nodeExecutable() {
+        String cached = cachedNode;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (DshRuntime.class) {
+            if (cachedNode != null) {
+                return cachedNode;
+            }
+            String best = null;
+            int bestMajor = -1;
+            for (String dir : nodeSearchDirs()) {
+                for (String name : WINDOWS ? List.of("node.exe") : List.of("node")) {
+                    Path candidate;
+                    try {
+                        candidate = Paths.get(dir, name);
+                    } catch (InvalidPathException e) {
+                        continue;
+                    }
+                    if (!Files.isExecutable(candidate)) {
+                        continue;
+                    }
+                    int major = nodeMajor(candidate.toString());
+                    if (major > bestMajor) {
+                        bestMajor = major;
+                        best = candidate.toString();
+                    }
+                }
+            }
+            if (best != null) {
+                LOG.info("选用 node: " + best + " (major=" + bestMajor + ")");
+                cachedNode = best;
+            }
+            return best;
+        }
+    }
+
+    private static List<String> nodeSearchDirs() {
+        List<String> dirs = new ArrayList<>();
+        String path = buildChildPath(loginShellEnv().get("PATH"));
+        if (path != null) {
+            for (String segment : path.split(Pattern.quote(File.pathSeparator))) {
+                String dir = segment.trim();
+                if (!dir.isEmpty() && !dirs.contains(dir)) {
+                    dirs.add(dir);
+                }
+            }
+        }
+        if (WINDOWS) {
+            for (String extra : List.of("C:\\Program Files\\nodejs", "C:\\Program Files (x86)\\nodejs")) {
+                if (!dirs.contains(extra)) {
+                    dirs.add(extra);
+                }
+            }
+        }
+        return dirs;
+    }
+
+    /**
+     * 读取 node 主版本号，读不到返回 -1
+     */
+    private static int nodeMajor(String executable) {
+        try {
+            ProcessBuilder builder = new ProcessBuilder(executable, "--version");
+            builder.redirectErrorStream(true);
+            Process process = builder.start();
+            StringBuilder output = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null && output.length() < 64) {
+                    output.append(line);
+                }
+            }
+            if (!process.waitFor(1500, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                return -1;
+            }
+            Matcher matcher = Pattern.compile("v?(\\d+)\\.").matcher(output.toString().trim());
+            return matcher.find() ? Integer.parseInt(matcher.group(1)) : -1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     /**
      * 用 node 直接执行 dsh 的脚本本体，绕开 shebang 对 PATH 的依赖；
      * 找不到脚本或 node 时返回 null
@@ -562,8 +680,10 @@ public final class DshRuntime {
             LOG.info("未定位到 dsh 的 bin.js，无法改用 node 启动");
             return null;
         }
-        String node = findExecutable(WINDOWS ? "node.exe" : "node",
-                buildChildPath(loginShellEnv().get("PATH")));
+        String node = siblingNode(executable);
+        if (node == null) {
+            node = nodeExecutable();
+        }
         if (node == null) {
             LOG.info("未找到 node，无法改用 node 启动 dsh");
             return null;
@@ -731,7 +851,12 @@ public final class DshRuntime {
     public static void prepareEnvironment(ProcessBuilder builder, String dshExecutable) {
         if (WINDOWS) {
             String path = buildChildPath(null);
-            String nodeDir = siblingNodeDir(dshExecutable);
+            // PATH 里可能同时存在多个 node（例如 D:\nodejs 与 C:\Program Files\nodejs），
+            // 优先使用版本最高的那个，避免 dsh 被旧 node 执行时报语法错误
+            String nodeDir = nodeDirOf(nodeExecutable());
+            if (nodeDir == null) {
+                nodeDir = siblingNodeDir(dshExecutable);
+            }
             builder.environment().put("PATH", nodeDir == null ? path : nodeDir + File.pathSeparator + path);
             return;
         }
@@ -750,6 +875,14 @@ public final class DshRuntime {
     /**
      * dsh 所在目录若自带 node，返回该目录；否则返回 null
      */
+    private static String nodeDirOf(String nodeExecutable) {
+        if (nodeExecutable == null || nodeExecutable.isBlank()) {
+            return null;
+        }
+        Path parent = Paths.get(nodeExecutable).toAbsolutePath().getParent();
+        return parent == null ? null : parent.toString();
+    }
+
     private static String siblingNodeDir(String dshExecutable) {
         if (dshExecutable == null || dshExecutable.isBlank()) {
             return null;

@@ -593,6 +593,12 @@ final class JcefLegacyCompat {
         private long cacheBytes;
         private volatile String origin;
         private volatile long epoch;
+        /** 是否需要对 JS 做旧内核语法改写（低版本 Chromium 才需要） */
+        private final boolean rewriteScripts;
+
+        LegacyRequestHandler(boolean rewriteScripts) {
+            this.rewriteScripts = rewriteScripts;
+        }
 
         void setServerUrl(String url) {
             invalidateCache();
@@ -663,6 +669,36 @@ final class JcefLegacyCompat {
             } catch (Throwable ignore) {
             }
             String url = request.getURL();
+            if (!rewriteScripts) {
+                // 新版 JCEF（Chromium ≥ 94）不需要任何改写：主文档也交给浏览器自己加载。
+                // 之前把主文档改由 Java 侧代理再回给 Chromium，会让 dsh 前端的
+                // WebSocket 连接反复卡在未就绪状态（页面一直显示“重新连接中”）。
+                return null;
+            }
+            if (isNavigation && isDocumentRequest(url)) {
+                // 旧内核注入 Iterator 兼容脚本：Chromium 122 以下没有 Iterator 全局对象，
+                // dsh 前端加载插件时会直接报 “Iterator is not defined”
+                return new CefResourceRequestHandlerAdapter() {
+                    @Override
+                    public CefResourceHandler getResourceHandler(CefBrowser b, CefFrame f, CefRequest req) {
+                        if (req == null) {
+                            return null;
+                        }
+                        String target;
+                        String cookie;
+                        try {
+                            target = req.getURL();
+                            cookie = req.getHeaderByName("Cookie");
+                        } catch (RuntimeException e) {
+                            return null;
+                        }
+                        if (target == null || target.isEmpty()) {
+                            return null;
+                        }
+                        return new AsyncBytesResourceHandler(LegacyRequestHandler.this, target, cookie, epoch, true);
+                    }
+                };
+            }
             if (!isScriptRequest(url, resourceType == CefRequest.ResourceType.RT_SCRIPT)) {
                 return null;
             }
@@ -716,6 +752,172 @@ final class JcefLegacyCompat {
             }
             return false;
         }
+
+        private boolean isDocumentRequest(String url) {
+            if (url == null || origin == null || !url.startsWith(origin + "/")) {
+                return false;
+            }
+            // 带 token 的首次访问由 dsh 返回 303 并下发 cookie，交给浏览器自己走完，
+            // 拦截它会把重定向替换成 404，页面直接白屏（ERR_HTTP_RESPONSE_CODE_FAILURE）
+            if (url.contains("token=")) {
+                return false;
+            }
+            String path = url.substring(origin.length());
+            int query = path.indexOf('?');
+            if (query >= 0) {
+                path = path.substring(0, query);
+            }
+            int hash = path.indexOf('#');
+            if (hash >= 0) {
+                path = path.substring(0, hash);
+            }
+            return path.isEmpty() || path.equals("/") || path.endsWith("/") || path.endsWith(".html");
+        }
+
+        /**
+         * 下载主文档并注入 Iterator 兼容脚本；失败返回 null，由上游回落到 404
+         */
+        private byte[] loadDocument(String url, String cookie, long expectedEpoch) throws IOException {
+            String currentUrl = url;
+            String currentCookie = cookie;
+            for (int hop = 0; hop < 4; hop++) {
+                HttpURLConnection connection = null;
+                try {
+                    URL target = URI.create(currentUrl).toURL();
+                    String protocol = target.getProtocol();
+                    if (!"http".equalsIgnoreCase(protocol) && !"https".equalsIgnoreCase(protocol)) {
+                        return null;
+                    }
+                    connection = (HttpURLConnection) target.openConnection();
+                    connection.setConnectTimeout(3000);
+                    connection.setReadTimeout(8000);
+                    connection.setUseCaches(false);
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setRequestProperty("Accept-Encoding", "identity");
+                    if (currentCookie != null && !currentCookie.isEmpty()) {
+                        connection.setRequestProperty("Cookie", currentCookie);
+                    }
+                    int code = connection.getResponseCode();
+                    if (code >= 300 && code < 400) {
+                        // 首次带 token 访问会 303 下发 cookie，这里自己跟着跳一次，保留注入能力
+                        String location = connection.getHeaderField("Location");
+                        if (location == null || location.isEmpty()) {
+                            return null;
+                        }
+                        String setCookie = connection.getHeaderField("Set-Cookie");
+                        if (setCookie != null && !setCookie.isEmpty()) {
+                            int semi = setCookie.indexOf(';');
+                            String pair = semi > 0 ? setCookie.substring(0, semi) : setCookie;
+                            currentCookie = currentCookie == null || currentCookie.isEmpty()
+                                    ? pair : currentCookie + "; " + pair;
+                        }
+                        currentUrl = URI.create(currentUrl).resolve(location).toString();
+                        continue;
+                    }
+                    if (code != HttpURLConnection.HTTP_OK) {
+                        return null;
+                    }
+                    byte[] raw = readAll(connection.getInputStream(), MAX_SCRIPT_BYTES);
+                    if (epoch != expectedEpoch) {
+                        return null;
+                    }
+                    return injectIteratorPolyfill(new String(raw, StandardCharsets.UTF_8))
+                            .getBytes(StandardCharsets.UTF_8);
+                } finally {
+                    if (connection != null) {
+                        connection.disconnect();
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static String injectIteratorPolyfill(String html) {
+            if (html == null || html.isEmpty()) {
+                return html == null ? "" : html;
+            }
+            String tag = "<script>" + ITERATOR_POLYFILL + MODERN_API_POLYFILL + "</script>";
+            String lower = html.toLowerCase(Locale.ROOT);
+            int head = lower.indexOf("<head");
+            if (head >= 0) {
+                int end = lower.indexOf('>', head);
+                if (end > 0) {
+                    return html.substring(0, end + 1) + tag + html.substring(end + 1);
+                }
+            }
+            int script = lower.indexOf("<script");
+            if (script >= 0) {
+                return html.substring(0, script) + tag + html.substring(script);
+            }
+            return tag + html;
+        }
+
+        /**
+         * Chromium 122 才提供 Iterator 全局对象与迭代器助手方法；
+         * 低版本 JCEF 下 dsh 前端加载插件会报 “Iterator is not defined”，这里补一个最小实现
+         */
+        private static final String ITERATOR_POLYFILL = "(function(){"
+                + "if(typeof window.Iterator==='function'&&window.Iterator.from)return;"
+                + "function wrap(src){var obj={};"
+                + "obj.next=function(){return src.next();};"
+                + "if(typeof Symbol!=='undefined'&&Symbol.iterator)obj[Symbol.iterator]=function(){return obj;};"
+                + "obj.map=function(fn){var s=src;return wrap({next:function(){var r=s.next();"
+                + "return r.done?r:{done:false,value:fn(r.value)};}});};"
+                + "obj.filter=function(fn){var s=src;return wrap({next:function(){for(;;){var r=s.next();"
+                + "if(r.done)return r;if(fn(r.value))return r;}}});};"
+                + "obj.take=function(n){var s=src,k=n;return wrap({next:function(){"
+                + "if(k<=0)return {done:true,value:undefined};k--;return s.next();}});};"
+                + "obj.drop=function(n){var s=src,k=n;return wrap({next:function(){"
+                + "while(k>0){s.next();k--;}return s.next();}});};"
+                + "obj.forEach=function(fn){var r;while(!(r=obj.next()).done)fn(r.value);};"
+                + "obj.toArray=function(){var out=[],r;while(!(r=obj.next()).done)out.push(r.value);return out;};"
+                + "obj.some=function(fn){var r;while(!(r=obj.next()).done){if(fn(r.value))return true;}return false;};"
+                + "obj.every=function(fn){var r;while(!(r=obj.next()).done){if(!fn(r.value))return false;}return true;};"
+                + "obj.find=function(fn){var r;while(!(r=obj.next()).done){if(fn(r.value))return r.value;}return undefined;};"
+                + "return obj;}"
+                + "var It=function(){};"
+                + "It.from=function(v){try{if(v&&typeof v.next==='function')return wrap(v);"
+                + "if(v&&typeof v[Symbol.iterator]==='function')return wrap(v[Symbol.iterator]());}catch(e){}"
+                + "return wrap({next:function(){return {done:true,value:undefined};}});};"
+                + "window.Iterator=It;})();";
+
+        /**
+         * 旧内核缺失的常用新 API 兜底，全部先判断再定义，新内核下不生效
+         */
+        private static final String MODERN_API_POLYFILL = "(function(){"
+                + "if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k);};"
+                + "if(!Promise.withResolvers)Promise.withResolvers=function(){var r,j;"
+                + "var p=new Promise(function(res,rej){r=res;j=rej;});return {promise:p,resolve:r,reject:j};};"
+                + "if(!Array.prototype.at)Array.prototype.at=function(i){var n=this.length;"
+                + "i=Math.trunc(i)||0;if(i<0)i+=n;return i<0||i>=n?undefined:this[i];};"
+                + "if(!String.prototype.at)String.prototype.at=function(i){var s=String(this);"
+                + "var a=Array.from(s);var v=a.at(i);return v;};"
+                + "if(!Array.prototype.with)Array.prototype.with=function(i,v){var c=this.slice();"
+                + "var n=c.length;i=Math.trunc(i)||0;if(i<0)i+=n;if(i<0||i>=n)throw new RangeError('index out of range');"
+                + "c[i]=v;return c;};"
+                + "if(!Array.prototype.toReversed)Array.prototype.toReversed=function(){return this.slice().reverse();};"
+                + "if(!Array.prototype.toSorted)Array.prototype.toSorted=function(f){return this.slice().sort(f);};"
+                + "if(!Array.prototype.toSpliced)Array.prototype.toSpliced=function(s,d){"
+                + "var c=this.slice(),a=Array.prototype.slice.call(arguments,2);"
+                + "c.splice.apply(c,[s,d].concat(a));return c;};"
+                + "if(!Array.prototype.findLast)Array.prototype.findLast=function(f,t){"
+                + "for(var i=this.length-1;i>=0;i--)if(f.call(t,this[i],i,this))return this[i];return undefined;};"
+                + "if(!Array.prototype.findLastIndex)Array.prototype.findLastIndex=function(f,t){"
+                + "for(var i=this.length-1;i>=0;i--)if(f.call(t,this[i],i,this))return i;return -1;};"
+                + "if(!Array.prototype.flat)Array.prototype.flat=function(d){d=d===undefined?1:d;"
+                + "var out=[];(function walk(a,l){for(var i=0;i<a.length;i++){var v=a[i];"
+                + "if(Array.isArray(v)&&l>0)walk(v,l-1);else out.push(v);}})(this,d);return out;};"
+                + "if(!Array.prototype.flatMap)Array.prototype.flatMap=function(f,t){"
+                + "return this.map(f,t).flat(1);};"
+                + "if(!String.prototype.replaceAll)String.prototype.replaceAll=function(p,r){"
+                + "if(p instanceof RegExp)return p.global?this.replace(p,r):this.valueOf().split(p).join(r);"
+                + "return this.split(p).join(r);};"
+                + "if(!Object.groupBy)Object.groupBy=function(items,f){var out={};"
+                + "for(var i=0;i<items.length;i++){var k=f(items[i],i);if(!Object.hasOwn(out,k))out[k]=[];out[k].push(items[i]);}"
+                + "return out;};"
+                + "if(!globalThis.queueMicrotask)globalThis.queueMicrotask=function(fn){"
+                + "Promise.resolve().then(fn);};"
+                + "})();";
 
         private byte[] loadTransformed(String url, String cookie, long expectedEpoch) throws IOException {
             byte[] cached = cacheGet(url);
@@ -772,16 +974,22 @@ final class JcefLegacyCompat {
         private final String url;
         private final String cookie;
         private final long epoch;
+        private final boolean document;
         private volatile byte[] content;
         private volatile boolean failed;
         private volatile boolean cancelled;
         private int offset;
 
         AsyncBytesResourceHandler(LegacyRequestHandler owner, String url, String cookie, long epoch) {
+            this(owner, url, cookie, epoch, false);
+        }
+
+        AsyncBytesResourceHandler(LegacyRequestHandler owner, String url, String cookie, long epoch, boolean document) {
             this.owner = owner;
             this.url = url;
             this.cookie = cookie;
             this.epoch = epoch;
+            this.document = document;
         }
 
         @Override
@@ -801,7 +1009,9 @@ final class JcefLegacyCompat {
                 return;
             }
             try {
-                byte[] data = owner.loadTransformed(url, cookie, epoch);
+                byte[] data = document
+                        ? owner.loadDocument(url, cookie, epoch)
+                        : owner.loadTransformed(url, cookie, epoch);
                 if (cancelled || owner.epoch != epoch) {
                     cancelQuietly(callback);
                     return;
@@ -841,20 +1051,22 @@ final class JcefLegacyCompat {
 
         @Override
         public void getResponseHeaders(CefResponse response, IntRef responseLength, StringRef redirectUrl) {
+            String mime = document ? "text/html" : "application/javascript";
+            String contentType = mime + "; charset=utf-8";
             byte[] current = content;
             if (failed || current == null) {
-                response.setMimeType("application/javascript");
+                response.setMimeType(mime);
                 response.setStatus(404);
                 response.setStatusText("Not Found");
-                response.setHeaderByName("Content-Type", "application/javascript; charset=utf-8", true);
+                response.setHeaderByName("Content-Type", contentType, true);
                 response.setHeaderByName("Cache-Control", "no-store", true);
                 responseLength.set(0);
                 return;
             }
-            response.setMimeType("application/javascript");
+            response.setMimeType(mime);
             response.setStatus(200);
             response.setStatusText("OK");
-            response.setHeaderByName("Content-Type", "application/javascript; charset=utf-8", true);
+            response.setHeaderByName("Content-Type", contentType, true);
             response.setHeaderByName("Cache-Control", "no-store", true);
             responseLength.set(current.length);
         }

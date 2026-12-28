@@ -49,6 +49,8 @@ public class PromptSettings implements PersistentStateComponent<PromptSettings> 
     private String language = defaultLanguage();
     private boolean useProjectFile = false;
     private String dshPath = "";
+    /** 是否在 IDE 启动后后台预加载 dsh 窗口，默认开启，保证点开工具窗时页面已就绪 */
+    private boolean preloadWindow = true;
 
     public static PromptSettings getInstance() {
         return ApplicationManager.getApplication().getService(PromptSettings.class);
@@ -91,6 +93,14 @@ public class PromptSettings implements PersistentStateComponent<PromptSettings> 
 
     public void setDshPath(String dshPath) {
         this.dshPath = dshPath == null ? "" : dshPath.trim();
+    }
+
+    public boolean isPreloadWindow() {
+        return preloadWindow;
+    }
+
+    public void setPreloadWindow(boolean preloadWindow) {
+        this.preloadWindow = preloadWindow;
     }
 
     /**
