@@ -1,5 +1,4 @@
 # DSH Pilot — JetBrains IDE AI 编程助手
-
 DSH Pilot 是 dsh（DeepSeek Harness）的 IntelliJ 平台扩展，把 dsh 的模型配置、AI 提交信息生成与 Web 智能体界面接入 IntelliJ IDEA、PyCharm 等 JetBrains IDE。插件不再维护独立的模型设置页，模型、接口地址与 API 密钥统一沿用本机 dsh 的配置。
 
 ## 功能特点
